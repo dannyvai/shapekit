@@ -264,6 +264,27 @@ def match_pair(d1, d2, ratio=0.8):
     return np.array(out, int).reshape(-1, 2)
 
 
+def _robust_F(p1, p2, th):
+    """MAGSAC++ fundamental-matrix fit that never raises. OpenCV's USAC asserts (!model.empty()) on
+    degenerate input (duplicate / near-collinear points, e.g. repeated texture or a static overlay);
+    treat that as a failed pair, retrying once with classic RANSAC."""
+    p1 = np.ascontiguousarray(p1, np.float64).reshape(-1, 2)
+    p2 = np.ascontiguousarray(p2, np.float64).reshape(-1, 2)
+    if len(p1) < 8 or len(np.unique(p1, axis=0)) < 8 or len(np.unique(p2, axis=0)) < 8:
+        return None, None
+    for method in (cv2.USAC_MAGSAC, cv2.FM_RANSAC):
+        try:
+            if method == cv2.FM_RANSAC:
+                F, inl = cv2.findFundamentalMat(p1, p2, method, th, 0.999, 2000)
+            else:
+                F, inl = cv2.findFundamentalMat(p1, p2, method, th, 0.9999, 10000)
+        except cv2.error:
+            continue
+        if F is not None and inl is not None and F.shape == (3, 3):
+            return F, inl
+    return None, None
+
+
 def _match_job(args):
     chunk_dir, i, j, min_inliers, th = args
     a = np.load(os.path.join(chunk_dir, "features", "%05d.npz" % i))
@@ -273,7 +294,7 @@ def _match_job(args):
     m = match_pair(d1, d2)
     if len(m) < min_inliers:
         return i, j, None
-    F, inl = cv2.findFundamentalMat(xy1[m[:, 0]], xy2[m[:, 1]], cv2.USAC_MAGSAC, th, 0.9999, 10000)
+    F, inl = _robust_F(xy1[m[:, 0]], xy2[m[:, 1]], th)
     if F is None or inl is None:
         return i, j, None
     inl = inl.ravel().astype(bool)
@@ -328,7 +349,7 @@ def match_features(chunk, pairs, min_inliers=25, px_thresh=None, force=False, wo
 def _verify(xy1, xy2, m, th, min_inliers):
     if len(m) < min_inliers:
         return None
-    F, inl = cv2.findFundamentalMat(xy1[m[:, 0]], xy2[m[:, 1]], cv2.USAC_MAGSAC, th, 0.9999, 10000)
+    F, inl = _robust_F(xy1[m[:, 0]], xy2[m[:, 1]], th)
     if F is None or inl is None or inl.sum() < min_inliers:
         return None
     return m[inl.ravel().astype(bool)]
