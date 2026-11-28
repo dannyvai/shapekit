@@ -32,12 +32,26 @@ def face_adjacency(F):
     return a, b
 
 
-def build_texture(chunk, size=8192, vis_scale=0.5, color_correction=True, smooth_iters=6, jpeg_quality=92,
+# "auto" texture size follows the depth-map quality, so a quick low-res run also gets a small, fast texture.
+AUTO_SIZE = {"ultra": 8192, "high": 8192, "medium": 4096, "low": 2048, "lowest": 1024}
+TEXTURE_SIZES = ["auto", "512", "1024", "2048", "4096", "8192", "16384"]
+
+
+def auto_texture_size(chunk):
+    q = (chunk.stats.get("depth_maps") or {}).get("quality")
+    return AUTO_SIZE.get(q, 8192), q
+
+
+def build_texture(chunk, size="auto", vis_scale=0.5, color_correction=True, smooth_iters=6, jpeg_quality=92,
                   blending="mosaic"):
     """blending: 'mosaic' (each face from its single best photo, per-photo gain) or 'multiband' (mosaic for
     detail + low frequencies blended across all photos that see the surface: seams and exposure steps
     between charts are levelled out)."""
     t0 = time.time()
+    if size in (None, "auto"):
+        size, q = auto_texture_size(chunk)
+        log("  texture size auto: %d (depth maps %s)" % (size, q or "unknown"))
+    size = int(size)
     V, F, VC = load_mesh(chunk)
     nf = len(F)
     fn, farea = face_normals(V, F)

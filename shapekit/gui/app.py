@@ -601,20 +601,24 @@ class MainWindow(QMainWindow):
     def texture(self):
         if not self._need("aligned"):
             return
-        v = ParamDialog.ask("Build Texture", [("size", "Texture size", "choice", "8192", ["2048", "4096", "8192", "16384"]),
+        from ..texture import TEXTURE_SIZES, auto_texture_size
+        auto_px, q = auto_texture_size(self.chunk)
+        v = ParamDialog.ask("Build Texture", [("size", "Texture size", "choice", "auto", TEXTURE_SIZES),
                                               ("blending", "Blending mode", "choice", "mosaic", ["mosaic", "multiband"])], self,
-                            note="Mosaic: every surface patch from its single best photo. Multiband: same detail, plus the "
-                                 "low frequencies blended across all photos, which levels out seams and exposure steps.")
+                            note="Auto = %d px here (from the %s depth-map quality); pick a size to override. "
+                                 "Mosaic: every surface patch from its single best photo. Multiband: same detail, plus the "
+                                 "low frequencies blended across all photos, which levels out seams and exposure steps."
+                                 % (auto_px, q or "unknown"))
         if v is not None:
             from ..texture import build_texture
-            self.run("Build texture", build_texture, self.chunk, int(v["size"]), blending=v["blending"],
+            self.run("Build texture", build_texture, self.chunk, v["size"], blending=v["blending"],
                      done=lambda _: self.set_display("Mesh (textured)"))
 
     def process_all(self, checked=False, resume_from=None):
         if not self._need(None):
             return
         v = ParamDialog.ask("Batch Process", [
-            ("preset", "Preset", "choice", "balanced", ["fast", "balanced", "quality"]),
+            ("preset", "Preset", "choice", "balanced", ["fastest", "fast", "balanced", "quality"]),
             ("features", "Features", "choice", "auto", FEATURES),
             ("markers", "Detect coded targets", "bool", True, None),
             ("depth_method", "Depth maps method", "choice", "planesweep", ["planesweep", "patchmatch"]),
@@ -623,7 +627,8 @@ class MainWindow(QMainWindow):
             ("blending", "Texture blending", "choice", "mosaic", ["mosaic", "multiband"]),
             ("fly", "Fly-through video", "choice", "none", ["none", "orbit", "helix", "flyover", "reveal", "topdown", "capture"])], self,
             note="Runs alignment (if needed), marker detection, depth maps, point cloud, mesh, texture, exports and report "
-                 "on the active chunk.")
+                 "on the active chunk. Fastest = quick preview: lowest settings at every step, SIFT features, "
+                 "1024 px texture.")
         if v is None:
             return
         from ..cli import cmd_process

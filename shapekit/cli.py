@@ -10,7 +10,7 @@
   python -m shapekit depth    PROJECT [--quality medium] [--filter moderate]
   python -m shapekit cloud    PROJECT
   python -m shapekit mesh     PROJECT [--face-count medium]
-  python -m shapekit texture  PROJECT [--size 8192]
+  python -m shapekit texture  PROJECT [--size auto|512..16384]
   python -m shapekit export   PROJECT [--model out.obj|.glb|.ply] [--points out.ply] [--colmap DIR]
   python -m shapekit report   PROJECT
   python -m shapekit info     PROJECT
@@ -31,14 +31,15 @@ from .project import Project
 from .util import log
 
 PRESETS = {
+    "fastest":  ("low", 4000, "lowest", "moderate", "low", 1024),   # quick preview; always SIFT
     #            align acc, keypoints, depth quality, filter,     face count, texture
     "fast":     ("medium", 6000, "low", "moderate", "low", 4096),
     "balanced": ("high", 8000, "medium", "moderate", "medium", 8192),
     "quality":  ("high", 12000, "high", "mild", "high", 8192),
 }
 # keypoint budgets for learned features (LightGlue scales ~quadratically with keypoints)
-LEARNED_KP = {"fast": 2048, "balanced": 4096, "quality": 8192}
-GPU_DEPTH = {"fast": "medium", "balanced": "high", "quality": "ultra"}
+LEARNED_KP = {"fastest": 2048, "fast": 2048, "balanced": 4096, "quality": 8192}
+GPU_DEPTH = {"fastest": "lowest", "fast": "medium", "balanced": "high", "quality": "ultra"}
 
 
 def resolve_features(name):
@@ -319,7 +320,9 @@ def cmd_process(a):
     from .texture import build_texture
     from .export import export_model, export_points, export_cameras
     from .report import generate_report
-    method = resolve_features(a.features)
+    method = "sift" if a.preset == "fastest" else resolve_features(a.features)
+    if a.preset == "fastest" and a.features not in (None, "auto", "sift"):
+        log("preset fastest: using SIFT features (ignoring --features %s)" % a.features)
     from .learned.mvs_gpu import gpu_available
     if method != "sift":
         kp = LEARNED_KP[a.preset]
@@ -380,7 +383,7 @@ def cmd_process(a):
     out = os.path.join(p.dir, "exports")
     log("Exporting model (OBJ + GLB), point cloud, cameras and markers to %s..." % out)
     export_model(ch, os.path.join(out, "model.obj"))
-    export_model(ch, os.path.join(out, "model.glb"), texture_size=4096)
+    export_model(ch, os.path.join(out, "model.glb"), texture_size=min(4096, tex))
     if not a.no_cloud:
         export_points(ch, os.path.join(out, "point_cloud.ply"))
     export_cameras(ch, os.path.join(out, "colmap"), copy_images=False)
@@ -497,7 +500,9 @@ def main(argv=None):
     sp("cloud", cmd_cloud)
     s = sp("mesh", cmd_mesh); s.add_argument("--face-count", default="medium", choices=["low", "medium", "high"])
     s.add_argument("--voxel", type=float, default=None)
-    s = sp("texture", cmd_texture); s.add_argument("--size", type=int, default=8192)
+    s = sp("texture", cmd_texture)
+    s.add_argument("--size", type=lambda x: x if x == "auto" else int(x), default="auto",
+                   help="atlas side in px, or 'auto' (from the depth-map quality: lowest 1024 ... high/ultra 8192)")
     s.add_argument("--blending", default="mosaic", choices=["mosaic", "multiband"])
     s = sp("sensor", cmd_sensor); s.add_argument("--sensor", type=int, default=None)
     s.add_argument("--model", choices=["frame", "fisheye_equidistant", "fisheye_equisolid"])
