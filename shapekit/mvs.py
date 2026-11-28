@@ -496,6 +496,9 @@ def _cloud_view(chunk, i, stride):
     img = read_image(chunk.abspath(cam))
     m1, m2, _ = cm.undistort_maps(sen.calib(), sen.width, sen.height, scale)
     col = cv2.remap(img, m1, m2, cv2.INTER_AREA)
+    if col.shape[:2] != (h, w):            # w / sen.width can round to a 1-px different size than the depth map
+        col = col[:h, :w]
+        col = cv2.copyMakeBorder(col, 0, h - col.shape[0], 0, w - col.shape[1], cv2.BORDER_REPLICATE)
     R, t = cm.rodrigues_to_R(cam.rvec)[0], np.asarray(cam.tvec)
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     Xc = (np.stack([xs, ys, np.ones_like(xs)], -1) @ np.linalg.inv(K).T) * D[..., None]
