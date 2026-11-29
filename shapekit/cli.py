@@ -112,7 +112,8 @@ def cmd_align(a):
     kp = a.keypoints or (10000 if method == "sift" else 4096)
     align_photos(ch, a.accuracy, kp, a.seq_window, a.generic, reset=a.reset, method=method,
                  reset_features=a.reset_features, retrieval=a.retrieval, cross_k=a.cross,
-                 use_markers=not a.no_markers, ba_precision=a.ba_precision)
+                 use_markers=not a.no_markers, ba_precision=a.ba_precision,
+                 split_groups=not a.no_split)
     p.save()
 
 
@@ -362,7 +363,8 @@ def cmd_process(a):
         return True
     if stage("Align Photos"):
         if not ch.aligned_cameras():
-            align_photos(ch, acc, kp, seq, gen, method=method, use_markers=not a.no_markers); p.save()
+            align_photos(ch, acc, kp, seq, gen, method=method, use_markers=not a.no_markers,
+                         split_groups=not getattr(a, "no_split", False)); p.save()
         else:
             log("  photos already aligned (%d cameras) - skipped" % len(ch.aligned_cameras()))
     if stage("Build Depth Maps"):              # depth maps already computed (depth/*.npz) are reused
@@ -483,6 +485,7 @@ def main(argv=None):
     s.add_argument("--retrieval", default="auto", choices=["auto", "salad", "dinov2", "vlad"],
                    help="global descriptor for pair preselection (auto = hybrid SALAD + VLAD when PyTorch is installed)")
     s.add_argument("--cross", type=int, default=6, help="retrieval pairs per photo from OTHER videos")
+    s.add_argument("--no-split", action="store_true", help="photo groups that cannot be joined to the main model are dropped instead of becoming new chunks")
     s.add_argument("--no-markers", action="store_true",
                    help="don't detect coded targets before alignment / use markers as tie points")
     s.add_argument("--reset", action="store_true", help="discard current alignment (keeps features/matches)")
@@ -582,6 +585,7 @@ def main(argv=None):
                    help="skip motion-blurred frames: minimum sharpness relative to nearby frames (0-1, 0 = off)")
     s.add_argument("--workers", type=int, default=None); s.add_argument("--no-cloud", action="store_true")
     s.add_argument("--features", default="auto", choices=["auto", "sift", "superpoint", "aliked", "disk"])
+    s.add_argument("--no-split", action="store_true", help="photo groups that cannot be joined to the main model are dropped instead of becoming new chunks")
     s.add_argument("--no-markers", action="store_true", help="skip coded-target detection")
     s.add_argument("--depth-method", default="planesweep", choices=["planesweep", "patchmatch"])
     s.add_argument("--blending", default="mosaic", choices=["mosaic", "multiband"])

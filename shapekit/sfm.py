@@ -30,6 +30,7 @@ class Reconstruction:
         self.rvec = np.zeros((n, 3)); self.tvec = np.zeros((n, 3))
         self.reg = np.zeros(n, bool)
         self.fails = np.zeros(n, int)
+        self.separate = []       # snapshots of camera groups that aligned on their own but could not be joined
         try:
             from .learned.ba_gpu import available
             self.use_gpu = available()
@@ -139,6 +140,13 @@ class Reconstruction:
         feats = {}
         best = None
         items = [kv for kv in items if self.allowed[kv[0][0]] and self.allowed[kv[0][1]]]
+        # how many verified pairs each photo has: start where the match graph is dense, not in a short
+        # video that is linked to nothing else (it would stay a small model on its own)
+        deg = np.zeros(self.n)
+        for (i, j), m in items:
+            if len(m) >= 30:
+                deg[i] += 1; deg[j] += 1
+        deg_ref = max(np.median(deg[deg > 0]) if (deg > 0).any() else 1.0, 1.0)
         for (i, j), m in items[:max_pairs * 3]:
             if len(m) < 100:
                 continue
@@ -168,6 +176,7 @@ class Reconstruction:
             if med < 1.5:
                 continue
             score = inl.sum() * min(1.0, med / 5.0) * (1.2 - min(hratio, 1.0))
+            score *= min(1.0, min(deg[i], deg[j]) / deg_ref) ** 0.5
             if best is None or score > best[0]:
                 best = (score, i, j, R, t.ravel(), med, inl.sum())
         if best is None:
@@ -466,10 +475,22 @@ class Reconstruction:
         t = _t.time()
         info = self.optimize(iters=15, intrinsics=True, progress="final bundle adjustment 3/3")
         log("  final bundle adjustment 3/3 done in %.0fs: rms %.2f px" % (_t.time() - t, info["final_rms"]))
+        if self.separate:
+            main = self._snap(); main_info = self.last_info
+            for k, S in enumerate(self.separate):
+                self._restore(S)
+                self.triangulate()
+                self.optimize(iters=25, intrinsics=True)
+                self.filter(max_err_px=2.0)
+                self.optimize(iters=15, intrinsics=True)
+                log("  separate group %d: %d cameras, %d tie points, rms %.2f px"
+                    % (k + 1, self.reg.sum(), int(self.Xv.sum()), self.last_info["final_rms"]))
+                self.separate[k] = self._snap()
+            self._restore(main); self.last_info = main_info
         return info
 
     # ------------------------------------------------------------------ components / merge by markers
-    _STATE = ("rvec", "tvec", "reg", "X", "Xv", "o_ok", "fails")
+    _STATE = ("rvec", "tvec", "reg", "X", "Xv", "o_ok", "fails", "intr")   # intr: each group self-calibrates
 
     def _snap(self):
         d = {k: getattr(self, k).copy() for k in self._STATE}
@@ -480,6 +501,7 @@ class Reconstruction:
         for k in self._STATE:
             setattr(self, k, d[k].copy())
         self.anchor = d["anchor"]
+        self.update_normalized()
 
     def align_components(self, min_size=6):
         """Cameras left unregistered (e.g. a video whose features never matched the others) are aligned as a
@@ -507,10 +529,23 @@ class Reconstruction:
             self.allowed = allowed0
             tried |= B["reg"] | rem
             if B["reg"].sum() < min_size or not self._merge(A, B):
-                self._restore(A)
-                if B["reg"].sum() >= min_size:
-                    log("  WARNING: a separate component of %d cameras could not be joined: place >= 3 coded "
-                        "targets / markers visible in both parts (or add overlap between the videos)" % B["reg"].sum())
+                nA, nB = int(A["reg"].sum()), int(B["reg"].sum())
+                if nB < min_size:
+                    self._restore(A)
+                    continue
+                if nB > nA:                      # keep the biggest model as the main one
+                    log("  the separate group (%d cameras) is larger than the current model (%d cameras): it becomes "
+                        "the main model" % (nB, nA))
+                    self._restore(B)
+                    tried |= A["reg"]            # its cameras are done: kept as a separate group, not re-aligned
+                    if nA >= min_size:
+                        self.separate.append(A)
+                else:
+                    self._restore(A)
+                    self.separate.append(B)
+                log("  WARNING: a group of %d cameras could not be joined to the main model; it is kept as a separate "
+                    "chunk. To join them, place >= 3 coded targets / markers visible in both parts (or add overlap "
+                    "between the videos), then use Align Chunks / Merge Chunks." % min(nA, nB))
                 continue
 
     def _merge(self, A, B):
@@ -610,6 +645,11 @@ class Reconstruction:
         for s, sen in enumerate(ch.sensors):
             sen.intr = self.intr[s][:8].copy()
         self.save_markers()
+        ch.stats["align"] = self._write_sparse(ch)
+        return ch.stats["align"]
+
+    def _write_sparse(self, ch, cam_map=None):
+        """Tie points of the registered cameras -> ch's sparse.npz. cam_map: old camera index -> index in ch."""
         o, pts_ids, op = self.ba_arrays()
         o = o[~self.o_mk[o]]                        # markers are stored with the markers, not as tie points
         pts_ids, op = np.unique(self.o_trk[o], return_inverse=True)
@@ -620,21 +660,74 @@ class Reconstruction:
         uv, z = cm.project(self.rvec[self.o_img[o]], self.tvec[self.o_img[o]], self.X[self.o_trk[o]],
                            self.intr[self.cam_sensor[self.o_img[o]]])
         err = np.linalg.norm(uv - self.o_uv[o], axis=1)
-        ch.save_sparse(points=self.X[pts_ids], colors=col.astype(np.uint8), obs_cam=self.o_img[o],
+        obs_cam = self.o_img[o] if cam_map is None else cam_map[self.o_img[o]]
+        ch.save_sparse(points=self.X[pts_ids], colors=col.astype(np.uint8), obs_cam=obs_cam,
                        obs_pt=op, obs_uv=self.o_uv[o].astype(np.float32), obs_err=err.astype(np.float32))
-        ch.stats["align"] = dict(cameras=int(len(ch.cameras)), aligned=int(self.reg.sum()),
-                                 tie_points=int(len(pts_ids)), projections=int(len(o)),
-                                 rms_reprojection_px=float(np.sqrt((err ** 2).mean())),
-                                 max_reprojection_px=float(err.max()) if len(err) else 0.0)
-        return ch.stats["align"]
+        return dict(cameras=int(len(ch.cameras)), aligned=int(self.reg.sum()),
+                    tie_points=int(len(pts_ids)), projections=int(len(o)),
+                    rms_reprojection_px=float(np.sqrt((err ** 2).mean())) if len(err) else 0.0,
+                    max_reprojection_px=float(err.max()) if len(err) else 0.0)
+
+    def save_separate(self, min_size=6):
+        """Each separate group becomes its own chunk (photos referenced, poses + tie points + region saved), so it
+        can be processed on its own and joined later with Align Chunks / Merge Chunks. Chunks split off by an
+        earlier run of this chunk are replaced."""
+        from . import chunks as CK
+        from .project import Sensor, Camera
+        ch, P = self.chunk, self.chunk.project
+        for k in reversed(range(len(P.chunks))):
+            if P.chunks[k] is not ch and P.chunks[k].stats.get("split_from") == ch.dirname:
+                log("  removing '%s' (split off by the previous alignment)" % P.chunks[k].label)
+                old = P.chunks[k].dir + "_removed"
+                if os.path.isdir(old):           # from an even earlier run
+                    import shutil
+                    shutil.rmtree(old, ignore_errors=True)
+                CK.remove_chunk(P, k)
+        made = []
+        if not self.separate:
+            return made
+        main = self._snap()
+        for S in sorted(self.separate, key=lambda d: -d["reg"].sum()):
+            if S["reg"].sum() < min_size:
+                continue
+            self._restore(S)
+            cams = np.where(self.reg)[0]
+            dst = CK.add_chunk(P, "%s - part %d" % (ch.label, len(made) + 2))
+            sens = sorted(set(int(s) for s in self.cam_sensor[cams]))
+            smap = {s: k for k, s in enumerate(sens)}
+            for s in sens:
+                sd = ch.sensors[s].to_dict()
+                sen = Sensor.from_dict(sd); sen.intr = self.intr[s][:8].copy()
+                dst.sensors.append(sen)
+            cam_map = -np.ones(self.n, int)
+            for c in cams:
+                src = ch.cameras[c]
+                nc = Camera.from_dict(src.to_dict())
+                nc.sensor = smap[int(self.cam_sensor[c])]
+                nc.path = CK._relink(src, ch, dst.dir)
+                nc.rvec, nc.tvec = self.rvec[c].copy(), self.tvec[c].copy()
+                cam_map[c] = len(dst.cameras)
+                dst.cameras.append(nc)
+            st = self._write_sparse(dst, cam_map)
+            dst.stats["align"] = st
+            dst.stats["split_from"] = ch.dirname
+            region_from_sparse(dst)
+            dst.add_log("Align Photos", 0.0, note="split off from '%s': could not be joined to its main model" % ch.label,
+                        **st)
+            log("  separate group of %d cameras saved as chunk '%s' (%d tie points, rms %.2f px)"
+                % (len(cams), dst.label, st["tie_points"], st["rms_reprojection_px"]))
+            made.append(dst)
+        self._restore(main)
+        return made
 
 
 def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=10, generic_k=12,
                  reset=False, method="sift", reset_features=False, resume=True, retrieval="auto", cross_k=6,
-                 use_markers=True, ba_precision=None):
+                 use_markers=True, ba_precision=None, split_groups=True):
     """reset: discard the current alignment (cameras) -- features and matches are reused if valid.
     reset_features: also recompute features + matches. resume: continue from an interrupted run.
-    ba_precision: None (keep current, default 'double') or 'mixed' (faster GPU bundle adjustment)."""
+    ba_precision: None (keep current, default 'double') or 'mixed' (faster GPU bundle adjustment).
+    split_groups: photo groups that align on their own but cannot be joined to the main model become new chunks."""
     t0 = time.time()
     _set_ba_precision(ba_precision)
     log("Align Photos [1/6] detecting %s features (%s accuracy) in %d photos (cached features are reused)"
@@ -667,6 +760,10 @@ def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=1
     log("Align Photos [6/6] saving cameras, tie points and markers...")
     st = rec.save()
     rec.clear_checkpoint()
+    if split_groups:
+        parts = rec.save_separate()
+        if parts:
+            st["separate_chunks"] = [c.label for c in parts]
     region_from_sparse(chunk)
     chunk.transform = None                       # new internal frame: the old transform is meaningless
     if use_markers:

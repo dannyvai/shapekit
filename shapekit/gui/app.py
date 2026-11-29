@@ -539,6 +539,7 @@ class MainWindow(QMainWindow):
             ("reset", "Reset current alignment", "bool", True, None),
             ("reset_features", "Recompute features && matches", "bool", False, None),
             ("markers", "Use coded targets / markers as tie points", "bool", True, None),
+            ("split", "Photo groups that can't be joined become new chunks", "bool", True, None),
             ("ba", "GPU bundle adjustment precision", "choice", "double", ["double", "mixed"])], self,
             note="auto = ALIKED + LightGlue on the GPU when PyTorch is installed, otherwise SIFT. Features, matches "
                  "and an interrupted alignment are reused automatically unless you tick the reset boxes. "
@@ -552,7 +553,8 @@ class MainWindow(QMainWindow):
         kp = v["keypoints"] or (10000 if method == "sift" else 4096)
         self.run("Align photos", align_photos, self.chunk, v["accuracy"], kp, v["seq"], v["generic"],
                  reset=v["reset"], method=method, reset_features=v["reset_features"],
-                 retrieval=v["retrieval"], cross_k=v["cross"], use_markers=v["markers"], ba_precision=v["ba"])
+                 retrieval=v["retrieval"], cross_k=v["cross"], use_markers=v["markers"], ba_precision=v["ba"],
+                 split_groups=v["split"])
 
     def optimize(self):
         if not self._need("aligned"):
