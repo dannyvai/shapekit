@@ -529,7 +529,7 @@ def build_point_cloud(chunk, point_spacing=None, stride=1, min_conf=0):
     from .util import fast_mode, n_workers
     cams = chunk.aligned_cameras()
     log("Build Point Cloud: back-projecting %d filtered depth maps into 3D (with colours and normals)..." % len(cams))
-    est = _estimate_raw_points(chunk, cams)
+    est = _estimate_raw_points(chunk, cams, stride)
     if fast_mode() and _needs_out_of_core(est):
         return _build_point_cloud_streaming(chunk, cams, stride, point_spacing, min_conf, est, t0)
     if fast_mode():
@@ -585,12 +585,18 @@ def _needs_out_of_core(est):
     return need > MEMORY_MARGIN * avail
 
 
-def _estimate_raw_points(chunk, cams):
+def _estimate_raw_points(chunk, cams, stride=1):
+    """Raw points the fusion will produce: the valid (filtered) depth pixels of ~10 sampled depth maps, scaled to
+    all views. Counting them matters: masks can leave only a few % of each depth map valid (turntable object
+    masks), and assuming a fixed fraction overestimated such clouds ~30x and sent them out-of-core needlessly."""
+    counts = []
     for i in cams[:: max(1, len(cams) // 10)]:
         d = load_depth(chunk, i)
         if d is not None:
-            return int(len(cams) * d["depth"].size * 0.7)
-    return 0
+            counts.append(int((d["depth"][::stride, ::stride] > 0).sum()))
+    if not counts:
+        return 0
+    return int(len(cams) * float(np.mean(counts)) * 1.1)
 
 
 def _build_point_cloud_streaming(chunk, cams, stride, point_spacing, min_conf, est, t0):
