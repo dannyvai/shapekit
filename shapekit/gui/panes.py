@@ -44,13 +44,22 @@ class WorkspacePane(QTreeWidget):
             menu.addAction("Duplicate…").triggered.connect(lambda: self.chunk_action.emit("duplicate", idx))
             menu.addAction("Remove").triggered.connect(lambda: self.chunk_action.emit("remove", idx))
             menu.addSeparator()
+        if idx is not None and idx >= 0 and getattr(self._chunk_of(idx), "turntable", None):
+            menu.addAction("Add Flipped Session…").triggered.connect(lambda: self.chunk_action.emit("flip", idx))
+            menu.addAction("Align Sessions").triggered.connect(lambda: self.chunk_action.emit("sessions", idx))
+            menu.addSeparator()
         menu.addAction("Add Chunk").triggered.connect(lambda: self.chunk_action.emit("add", -1))
         menu.addAction("Align Chunks…").triggered.connect(lambda: self.chunk_action.emit("align", -1))
         menu.addAction("Merge Chunks…").triggered.connect(lambda: self.chunk_action.emit("merge", -1))
         menu.exec(self.viewport().mapToGlobal(pos))
 
+    def _chunk_of(self, idx):
+        P = getattr(self, "_project", None)
+        return P.chunks[idx] if P is not None and 0 <= idx < len(P.chunks) else None
+
     def refresh(self, project, chunk):
         self.clear()
+        self._project = project
         if project is None:
             return
         root = QTreeWidgetItem([os.path.basename(project.dir), "%d chunk%s" % (len(project.chunks), "s" if len(project.chunks) != 1 else "")])
@@ -72,6 +81,11 @@ class WorkspacePane(QTreeWidget):
                     it.setData(0, Qt.UserRole, layer)
                 return it
             add("Cameras", "%d/%d aligned" % (len(c.aligned_cameras()), len(c.cameras)))
+            if getattr(c, "turntable", None):
+                ses = c.turntable.get("sessions", {})
+                est = c.turntable.get("estimate", {})
+                add("Turntable", ", ".join("%s%s" % (k, " (%.0f°)" % est[k]["total"] if k in est else "")
+                                           for k in ses) or "yes")
             models = sorted({s.model for s in c.sensors})
             if models and models != ["frame"]:
                 add("Camera model", ", ".join(models))
@@ -145,9 +159,14 @@ class PhotosPane(QWidget):
         for i, c in enumerate(chunk.cameras):
             it = QListWidgetItem(QIcon(ph), self._text(c))
             it.setData(Qt.UserRole, i)
-            it.setToolTip("%s\nsource: %s frame %s\nquality: %s\n%s%s" % (
+            tt = ""
+            if c.session is not None:
+                a = c.angle if c.angle is not None else c.angle_est
+                tt = "\nturntable session: %s, angle: %s" % (c.session, "-" if a is None else "%.1f°%s" % (
+                    a, "" if c.angle is not None else " (estimated)"))
+            it.setToolTip("%s\nsource: %s frame %s\nquality: %s\n%s%s%s" % (
                 c.label, c.source or "-", c.frame if c.frame is not None else "-", c.quality,
-                "aligned" if c.aligned else "NOT aligned", "" if c.enabled else "\nDISABLED"))
+                "aligned" if c.aligned else "NOT aligned", "" if c.enabled else "\nDISABLED", tt))
             self.list.addItem(it)
         self._queue = list(range(len(chunk.cameras)))
         self._timer.start(0)
@@ -155,6 +174,9 @@ class PhotosPane(QWidget):
 
     def _text(self, c):
         flag = "✓" if c.aligned else "✗"
+        a = c.angle if c.angle is not None else getattr(c, "angle_est", None)
+        if c.session is not None and a is not None and c.aligned:
+            return "%s %s\nq %.2f  %.0f°" % (flag, c.label[-10:], c.quality or 0, a)
         return "%s %s\nq %.2f" % (flag, c.label[-10:], c.quality or 0)
 
     def _load_some(self):

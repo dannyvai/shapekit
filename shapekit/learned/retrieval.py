@@ -124,7 +124,11 @@ class GlobalDescriptor:
 def global_descriptors(chunk, kind="salad", force=False):
     """Compute (or load cached) global descriptors for all cameras of the chunk."""
     from ..util import log, read_image
-    p = os.path.join(chunk.dir, "features", "global_%s.npz" % kind)
+    from .. import masks as MS
+    # alignment masks (turntable: only what turns) are applied: otherwise the static room dominates and every
+    # frame looks alike
+    amask = any(MS.has_align_mask(chunk, i) for i in range(len(chunk.cameras)))
+    p = os.path.join(chunk.dir, "features", "global_%s%s.npz" % (kind, "_masked" if amask else ""))
     labels = np.array([c.label for c in chunk.cameras])
     if os.path.exists(p) and not force:
         d = np.load(p)
@@ -137,6 +141,11 @@ def global_descriptors(chunk, kind="salad", force=False):
     B = 16
     for b0 in range(0, len(chunk.cameras), B):
         ims = [read_image(chunk.abspath(c), scale=0.5) for c in chunk.cameras[b0:b0 + B]]
+        if amask:
+            for k, im in enumerate(ims):
+                m = MS.load_align_mask(chunk, b0 + k, (im.shape[1], im.shape[0]))
+                if m is not None:
+                    im[~m] = 0
         shapes = {im.shape for im in ims}
         if len(shapes) == 1:
             descs.append(g.describe(ims, B))

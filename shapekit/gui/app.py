@@ -123,6 +123,8 @@ class MainWindow(QMainWindow):
         w = mb.addMenu("&Workflow")
         self.workflow_actions = [
             self._act(w, "Import Video…", self.import_video),
+            self._act(w, "Import Turntable Video…", self.import_turntable_video,
+                      tip="The object turns on a turntable and the camera stays: only what turns is used for alignment"),
             self._act(w, "Add Photos…", self.add_photos),
         ]
         w.addSeparator()
@@ -302,6 +304,7 @@ class MainWindow(QMainWindow):
         "align": "Detected features and matches are cached and reused.",
         "process_all": "Finished batch steps are skipped.",
         "import_video": "Videos that were fully imported are skipped.",
+        "import_turntable_video": "Import the video again (the keyframes of the interrupted import are replaced).",
     }
 
     def _offer_resume(self, crashed):
@@ -511,6 +514,46 @@ class MainWindow(QMainWindow):
                 self.project.save()
                 projlog.journal_update(files=files[i + 1:])         # what is left if the app dies now
         self.run("Import video", job, resume=dict(files=list(files)))
+
+    SPEED_MODES = ["Unknown (turned by hand)", "Degrees per second", "Seconds per full turn"]
+
+    def import_turntable_video(self, checked=False, files=None, session=None, title="Import Turntable Video"):
+        """Turntable capture: the object turns, the camera stays (tripod or hand-held)."""
+        if not self._need(None) or not self._ensure_ffmpeg():
+            return
+        if not files:
+            files, _ = QFileDialog.getOpenFileNames(self, title, "", "Video (*.mp4 *.mov *.m4v *.avi *.mkv *.mts)")
+        if not files:
+            return
+        import os as _os
+        default_ses = session or _os.path.splitext(_os.path.basename(files[0]))[0]
+        v = ParamDialog.ask(title, [
+            ("session", "Session (pose of the object)", "text", default_ses, None),
+            ("speed_mode", "Turntable speed", "choice", self.SPEED_MODES[0], self.SPEED_MODES),
+            ("speed", "Speed value (deg/s or s per turn)", "float", 0.0, (0.0, 3600.0, 2)),
+            ("direction", "Turn direction (seen from above)", "choice", "ccw", ["ccw", "cw"]),
+            ("step", "Keyframe every … degrees of rotation", "float", 4.0, (1.0, 30.0, 1))], self,
+            note="The room around the turntable does not move with the object, so it is masked out of alignment "
+                 "automatically (a hand-held camera is fine). Keyframes are taken every few degrees of rotation: "
+                 "with a motorised turntable give its speed; when it is turned by hand the rotation is measured "
+                 "from the video. To capture the bottom, align this session, then right-click the chunk > Add Flipped "
+                 "Session.")
+        if v is None:
+            return
+        speed = 0.0
+        if v["speed_mode"] == self.SPEED_MODES[1]:
+            speed = float(v["speed"])
+        elif v["speed_mode"] == self.SPEED_MODES[2] and float(v["speed"]) > 0:
+            speed = 360.0 / float(v["speed"])
+        from ..turntable import import_turntable_video
+
+        def job():
+            for i, f in enumerate(files):
+                ses = v["session"] if len(files) == 1 else "%s_%d" % (v["session"], i + 1)
+                import_turntable_video(self.chunk, f, session=ses, step_deg=v["step"], deg_per_s=speed,
+                                       direction=v["direction"])
+                self.project.save()
+        self.run("Import turntable video", job)
 
     def add_photos(self):
         if not self._need(None):
@@ -1007,14 +1050,43 @@ class MainWindow(QMainWindow):
             new = 0 if idx == self.chunk_idx else (self.chunk_idx - 1 if idx < self.chunk_idx else self.chunk_idx)
             self.chunk_idx = new; self.chunk = P.chunk(new)
             self.save(); self.set_chunk(new)
+        elif action == "flip":
+            # a new chunk for the next pose of the object, then the turntable import into it
+            src = P.chunks[idx]
+            ch = CK.add_chunk(P, src.label + " flipped"); self.save(); self.set_chunk(len(P.chunks) - 1)
+            self.status("Added '%s' for the flipped pose — import its turntable video" % ch.label)
+            self.import_turntable_video(session="flipped", title="Add Flipped Session")
+        elif action == "sessions":
+            tt = [k for k, c in enumerate(P.chunks) if getattr(c, "turntable", None) and c.aligned_cameras()]
+            if len(tt) < 2:
+                QMessageBox.information(self, "Align sessions", "Align at least two turntable sessions (chunks) "
+                                        "first: right-click a chunk > Add Flipped Session."); return
+            ref = idx if idx in tt else tt[0]
+
+            def job():
+                return CK.align_chunks(P, ref, [k for k in tt if k != ref], "object")
+
+            def done(res):
+                self.save(); self.refresh_all()
+                if res:
+                    worst = max(r["rmse_rel"] for r in res.values())
+                    q = "good" if worst < 0.01 else ("fair" if worst < 0.03 else "poor - check the result")
+                    QMessageBox.information(self, "Align sessions", "\n".join(
+                        "'%s' joined to '%s' by %d object points (of %d candidates), error %.1f%% of the object "
+                        "size" % (P.chunks[k].label, P.chunks[ref].label, r["n"], r["candidates"], 100 * r["rmse_rel"])
+                        for k, r in res.items()) + "\n\nQuality: %s.\nNext: Workflow > Merge Chunks to make one "
+                        "model, then build depth maps, mesh and texture on the merged chunk." % q)
+            self.run("Align sessions", job, done=done)
         elif action == "align":
             if len(P.chunks) < 2:
                 QMessageBox.information(self, "Align chunks", "Add a second chunk first."); return
+            all_tt = all(getattr(c, "turntable", None) for c in P.chunks)
             v = ParamDialog.ask("Align Chunks", [
                 ("ref", "Reference chunk", "choice", labels[self.chunk_idx], labels),
-                ("by", "Method", "choice", "markers", ["markers", "cameras"])], self,
+                ("by", "Method", "choice", "object" if all_tt else "markers", ["markers", "cameras", "object"])], self,
                 note="All other chunks are moved into the reference chunk's coordinate system. markers = markers with "
-                     "the same label in both chunks (>= 3, e.g. coded targets); cameras = the same photos aligned in both.")
+                     "the same label in both chunks (>= 3, e.g. coded targets); cameras = the same photos aligned in both; "
+                     "object = turntable sessions of one object in different poses (matched on the object only).")
             if v is None:
                 return
             ref = labels.index(v["ref"])

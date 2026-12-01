@@ -12,6 +12,7 @@ import numpy as np
 import cv2
 
 from .util import log, read_image, UnionFind
+from . import masks as MS
 
 ACCURACY = {"highest": 2.0, "high": 1.0, "medium": 0.5, "low": 0.25, "lowest": 0.125}
 # Learned features: images run through the network at native size when they fit in the GPU memory free at
@@ -85,9 +86,18 @@ def detect_features(chunk, accuracy="high", max_features=10000, force=False, mas
         p = _feat_path(chunk, i)
         if os.path.exists(p) and not force:
             continue
+        # masked areas get no features at all (not just no tie points): if they were matched, a dominant
+        # masked part (e.g. the static room around a turntable) would win the geometric verification and the
+        # matches that matter would be thrown away as outliers
+        fmask = MS.load_feature_mask(chunk, i)
         if method != "sift":
             img = read_image(chunk.abspath(cam))
             f = lf.extract(img, resize=learned_resize(lf, img.shape[1], img.shape[0], scale, shrunk))
+            if fmask is not None and len(f["xy"]):
+                fm = cv2.resize(fmask.astype(np.uint8), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+                xi_ = np.clip(f["xy"].round().astype(int), 0, [img.shape[1] - 1, img.shape[0] - 1])
+                sel = fm[xi_[:, 1], xi_[:, 0]] > 0
+                f = {k: (v[sel] if hasattr(v, "__len__") and len(v) == len(sel) else v) for k, v in f.items()}
             xy = f["xy"]
             xi = np.clip(xy.round().astype(int), 0, [img.shape[1] - 1, img.shape[0] - 1])
             rgb = img[xi[:, 1], xi[:, 0], ::-1] if len(xy) else np.zeros((0, 3), np.uint8)
@@ -104,6 +114,9 @@ def detect_features(chunk, accuracy="high", max_features=10000, force=False, mas
             mp = os.path.join(masks_dir, cam.label + ".png")
             if os.path.exists(mp):
                 mask = cv2.resize(cv2.imread(mp, 0), (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+        if fmask is not None:
+            fm = cv2.resize(fmask.astype(np.uint8) * 255, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+            mask = fm if mask is None else cv2.bitwise_and(mask, fm)
         kps, desc = sift.detectAndCompute(gray, mask)
         if desc is None or len(kps) == 0:
             np.savez(p, xy=np.zeros((0, 2), np.float32), desc=np.zeros((0, 128), np.float16),
@@ -178,6 +191,24 @@ def preselect_pairs(chunk, sequential_window=10, generic_k=12, exhaustive_below=
         for a in range(len(lst)):
             for b in range(a + 1, min(len(lst), a + 1 + sequential_window)):
                 pairs.add((min(lst[a], lst[b]), max(lst[a], lst[b])))
+    # turntable sessions with known angles (motorised turntable): every pair within pair_deg of rotation, including
+    # across the 0/360 seam -- the loop closes without depending on retrieval
+    tt = getattr(chunk, "turntable", None)
+    if tt:
+        pair_deg = float(tt.get("pair_deg", 40.0))
+        by_ses = {}
+        for i in idx:
+            c = chunk.cameras[i]
+            if c.session is not None and c.angle is not None:
+                by_ses.setdefault(c.session, []).append(i)
+        n0 = len(pairs)
+        for ses, lst in by_ses.items():
+            ang = np.array([chunk.cameras[i].angle for i in lst], float)
+            d = np.abs((ang[:, None] - ang[None, :] + 180.0) % 360.0 - 180.0)
+            for a, b in zip(*np.where(np.triu(d <= pair_deg, 1))):
+                pairs.add((min(lst[a], lst[b]), max(lst[a], lst[b])))
+        if len(pairs) > n0:
+            log("  turntable: %d pairs within %.0f deg of rotation" % (len(pairs) - n0, pair_deg))
     n_seq = len(pairs)
     # Similarity matrices to rank candidates. 'auto' = hybrid: candidates are interleaved from SALAD (learned,
     # robust to lighting / season / large viewpoint change) and VLAD of local features (best at finding actual
@@ -303,15 +334,51 @@ def _match_job(args):
     return i, j, m[inl]
 
 
-def match_features(chunk, pairs, min_inliers=25, px_thresh=None, force=False, workers=None):
+def tried_pairs(chunk):
+    """Pairs already matched (verified or not) according to matches.npz (empty set if there is none)."""
+    p = os.path.join(chunk.dir, "matches.npz")
+    if not os.path.exists(p):
+        return set()
+    with np.load(p) as d:                       # closed at once: Windows cannot replace / delete an open file
+        src = d["tried"] if "tried" in d else d["pairs"][:, :2]
+        return {(int(a), int(b)) for a, b in src}
+
+
+def match_features(chunk, pairs, min_inliers=25, px_thresh=None, force=False, workers=None, append=False):
+    """append: keep the existing matches and match only the pairs not tried yet (used by turntable alignment,
+    which adds loop-closure pairs once the rotation angles are known)."""
     out_p = chunk.path("matches.npz")
     if os.path.exists(out_p) and not force:
-        log("  matches already computed - reused")
+        if not append:
+            log("  matches already computed - reused")
+            return
+        tried = tried_pairs(chunk)
+        todo = sorted({(min(i, j), max(i, j)) for i, j in pairs} - tried)
+        if not todo:
+            log("  matches already computed - reused")
+            return
+        log("  matching %d new pairs (%d already matched)" % (len(todo), len(tried)))
+        with np.load(out_p) as old:             # load fully and close (Windows keeps open files locked)
+            old_pairs, old_m = old["pairs"], old["matches"]
+        new_p = chunk.path("matches_new.npz")
+        _match_into(chunk, todo, min_inliers, px_thresh, workers, new_p)
+        with np.load(new_p) as new:
+            new_pairs, new_m = new["pairs"], new["matches"]
+        allp = np.concatenate([old_pairs.reshape(-1, 3), new_pairs.reshape(-1, 3)])
+        allm = np.concatenate([old_m.reshape(-1, 2), new_m.reshape(-1, 2)])
+        np.savez_compressed(out_p, pairs=allp, matches=allm,
+                            offsets=np.concatenate([[0], np.cumsum(allp[:, 2])]),
+                            tried=np.array(sorted(tried | set(todo)), int).reshape(-1, 2))
+        os.remove(new_p)
         return
     if force:
         for fn in ("matches_partial.npz", "align_checkpoint.npz"):
             if os.path.exists(os.path.join(chunk.dir, fn)):
                 os.remove(os.path.join(chunk.dir, fn))
+    _match_into(chunk, pairs, min_inliers, px_thresh, workers, out_p)
+
+
+def _match_into(chunk, pairs, min_inliers, px_thresh, workers, out_p):
     method = feature_method(chunk)
     if method != "sift":
         return _match_learned(chunk, pairs, method, min_inliers, px_thresh, out_p)
@@ -342,7 +409,8 @@ def match_features(chunk, pairs, min_inliers=25, px_thresh=None, force=False, wo
     counts = pairs_arr[:, 2]
     np.savez_compressed(out_p, pairs=pairs_arr,
                         matches=np.concatenate(M) if M else np.zeros((0, 2), int),
-                        offsets=np.concatenate([[0], np.cumsum(counts)]))
+                        offsets=np.concatenate([[0], np.cumsum(counts)]),
+                        tried=np.array([(min(i, j), max(i, j)) for i, j in pairs], int).reshape(-1, 2))
     log("  %d/%d pairs verified, median %d inliers" % (len(P), len(pairs), int(np.median(counts)) if len(P) else 0))
 
 
@@ -355,6 +423,25 @@ def _verify(xy1, xy2, m, th, min_inliers):
     return m[inl.ravel().astype(bool)]
 
 
+def learned_matcher(chunk, method=None):
+    """The LightGlue matcher set up like the chunk's features were extracted (method / keypoints / resize)."""
+    import json
+    from . import learned
+    meta = json.load(open(os.path.join(chunk.dir, "features", "meta.json")))
+    method = method or meta.get("method", "sift")
+    sen0 = chunk.sensors[chunk.cameras[0].sensor]
+    sc = ACCURACY[meta.get("accuracy", "high")]
+    return learned.get(method, meta.get("max_features", 4096),
+                       None if sc >= 1 else int(round(max(sen0.width, sen0.height) * sc)))
+
+
+def device_key(chunk, i):
+    """Key of photo i's features in the matcher's GPU cache: the feature file itself (the cache outlives the chunk
+    -- the GUI keeps the model loaded across chunks and projects -- so a photo index alone would be ambiguous)."""
+    fp = os.path.abspath(_feat_path(chunk, i))
+    return (fp, os.stat(fp).st_mtime_ns)
+
+
 def _match_learned(chunk, pairs, method, min_inliers, px_thresh, out_p):
     """LightGlue on the GPU with descriptors cached on the device; MAGSAC++ verification runs on CPU threads
     in parallel. Progress is checkpointed (matches_partial.npz) so an interrupted run resumes."""
@@ -362,11 +449,7 @@ def _match_learned(chunk, pairs, method, min_inliers, px_thresh, out_p):
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
     from . import learned
-    meta = json.load(open(os.path.join(chunk.dir, "features", "meta.json")))
-    sen0 = chunk.sensors[chunk.cameras[0].sensor]
-    sc = ACCURACY[meta.get("accuracy", "high")]
-    lf = learned.get(method, meta.get("max_features", 4096),
-                     None if sc >= 1 else int(round(max(sen0.width, sen0.height) * sc)))
+    lf = learned_matcher(chunk, method)
     part_p = os.path.join(chunk.dir, "matches_partial.npz")
     P, M = [], []
     done = set()
@@ -386,7 +469,8 @@ def _match_learned(chunk, pairs, method, min_inliers, px_thresh, out_p):
             if len(host) > 400:
                 host.pop(next(iter(host)))
             d = np.load(_feat_path(chunk, i))
-            host[i] = (d["xy"], lf.to_device(i, d["xy"], d["desc"], tuple(d["image_size"].tolist())))
+            host[i] = (d["xy"], lf.to_device(device_key(chunk, i), d["xy"], d["desc"],
+                                             tuple(d["image_size"].tolist())))
         return host[i]
 
     def save_partial():
@@ -423,15 +507,16 @@ def _match_learned(chunk, pairs, method, min_inliers, px_thresh, out_p):
     pairs_arr = np.array(P, int).reshape(-1, 3)
     counts = pairs_arr[:, 2]
     np.savez_compressed(out_p, pairs=pairs_arr, matches=np.concatenate(M) if M else np.zeros((0, 2), int),
-                        offsets=np.concatenate([[0], np.cumsum(counts)]))
+                        offsets=np.concatenate([[0], np.cumsum(counts)]),
+                        tried=np.array([(min(i, j), max(i, j)) for i, j in pairs], int).reshape(-1, 2))
     if os.path.exists(part_p):
         os.remove(part_p)
     log("  %d/%d pairs verified, median %d inliers" % (len(P), len(pairs), int(np.median(counts)) if len(P) else 0))
 
 
 def load_matches(chunk):
-    d = np.load(chunk.path("matches.npz"))
-    pairs, matches, off = d["pairs"], d["matches"], d["offsets"]
+    with np.load(chunk.path("matches.npz")) as d:   # closed at once (the file is rewritten by later steps)
+        pairs, matches, off = d["pairs"], d["matches"], d["offsets"]
     return {(int(p[0]), int(p[1])): matches[off[k]:off[k + 1]] for k, p in enumerate(pairs)}
 
 

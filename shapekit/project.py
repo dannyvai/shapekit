@@ -55,6 +55,9 @@ class Camera:
         self.quality = kw.get("quality")
         self.source = kw.get("source")
         self.frame = kw.get("frame")
+        self.session = kw.get("session")     # turntable: which pose of the object (see turntable.py)
+        self.angle = kw.get("angle")         # turntable: rotation angle in degrees when the speed is known
+        self.angle_est = kw.get("angle_est")  # turntable: rotation angle estimated by alignment (degrees)
         self.rvec = np.asarray(kw["rvec"]) if kw.get("rvec") is not None else None
         self.tvec = np.asarray(kw["tvec"]) if kw.get("tvec") is not None else None
 
@@ -69,6 +72,12 @@ class Camera:
     def to_dict(self):
         d = dict(label=self.label, path=self.path, sensor=self.sensor, enabled=self.enabled,
                  quality=self.quality, source=self.source, frame=self.frame)
+        if self.session is not None:
+            d["session"] = self.session
+        if self.angle is not None:
+            d["angle"] = float(self.angle)
+        if self.angle_est is not None:
+            d["angle_est"] = float(self.angle_est)
         if self.aligned:
             d["rvec"], d["tvec"] = list(map(float, self.rvec)), list(map(float, self.tvec))
         return d
@@ -92,6 +101,7 @@ class Chunk:
         self.markers = []      # see markers.py
         self.scalebars = []
         self.transform = None  # 4x4 similarity internal -> world (None = identity / arbitrary scale)
+        self.turntable = None  # dict(sessions={name: settings}) for turntable captures (turntable.py)
 
     @property
     def dir(self):
@@ -125,7 +135,8 @@ class Chunk:
     def to_dict(self):
         return dict(label=self.label, dirname=self.dirname, sensors=[s.to_dict() for s in self.sensors],
                     cameras=[c.to_dict() for c in self.cameras], region=self.region, stats=self.stats, log=self.log,
-                    markers=self.markers, scalebars=self.scalebars, transform=self.transform)
+                    markers=self.markers, scalebars=self.scalebars, transform=self.transform,
+                    **({"turntable": self.turntable} if self.turntable else {}))
 
     @staticmethod
     def from_dict(project, d):
@@ -134,6 +145,7 @@ class Chunk:
         ch.cameras = [Camera.from_dict(c) for c in d["cameras"]]
         ch.region, ch.stats, ch.log = d.get("region"), d.get("stats", {}), d.get("log", [])
         ch.markers, ch.scalebars, ch.transform = d.get("markers", []), d.get("scalebars", []), d.get("transform")
+        ch.turntable = d.get("turntable")
         return ch
 
 

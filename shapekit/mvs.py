@@ -31,8 +31,8 @@ class View:
         self.color = cv2.remap(img, m1, m2, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         self.gray = cv2.cvtColor(self.color, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
         self.valid = cv2.remap(np.ones(img.shape[:2], np.uint8), m1, m2, cv2.INTER_NEAREST) > 0
-        from .masks import load_mask
-        mk = load_mask(chunk, i, (img.shape[1], img.shape[0]))
+        from .masks import load_depth_mask
+        mk = load_depth_mask(chunk, i, (img.shape[1], img.shape[0]))
         if mk is not None:                         # masked pixels get no depth
             self.valid &= cv2.remap(mk.astype(np.uint8), m1, m2, cv2.INTER_NEAREST) > 0
         self.R = cm.rodrigues_to_R(cam.rvec)[0]

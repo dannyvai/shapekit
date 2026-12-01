@@ -48,7 +48,7 @@ def duplicate_chunk(project, idx, label=None, items=("features", "alignment", "d
     d = json.loads(json.dumps(src.to_dict()))      # deep copy
     tmp = Chunk.from_dict(project, d)
     dst.sensors, dst.markers, dst.scalebars = tmp.sensors, tmp.markers, tmp.scalebars
-    dst.region, dst.transform = tmp.region, tmp.transform
+    dst.region, dst.transform, dst.turntable = tmp.region, tmp.transform, tmp.turntable
     dst.stats = {k: v for k, v in tmp.stats.items()}
     dst.log = list(tmp.log)
     dst.cameras = tmp.cameras
@@ -72,7 +72,7 @@ def duplicate_chunk(project, idx, label=None, items=("features", "alignment", "d
         copy += ["mesh.ply"]
     if "texture" in items:
         copy += ["model"]
-    copy += ["masks"]
+    copy += ["masks", "masks_align", "masks_object"]
     for name in copy:
         s = os.path.join(src.dir, name)
         t = os.path.join(dst.dir, name)
@@ -125,7 +125,11 @@ def chunk_correspondences(a, b, method="markers"):
 
 def align_chunks(project, ref_idx, idxs, method="markers"):
     """Set the transforms of chunks idxs so they share the frame of chunk ref_idx (Metashape: Align Chunks).
+    method: markers | cameras | object (turntable sessions of one object in different poses).
     Returns {idx: dict(n, rmse)} -- rmse in the reference chunk's world units."""
+    if method == "object":                       # turntable sessions: the object alone (turntable.align_sessions)
+        from .turntable import align_sessions
+        return align_sessions(project, ref_idx, idxs)
     ref = project.chunks[ref_idx]
     Tref = get_transform(ref)
     out = {}
@@ -187,6 +191,11 @@ def merge_chunks(project, idxs, label="Merged Chunk", merge_markers=True, merge_
     cloud = []
     meshes = []
     for ch in chunks:
+        if ch.turntable:                          # keep the turntable sessions of every merged chunk
+            out.turntable = out.turntable or {"sessions": {}}
+            out.turntable["sessions"].update(ch.turntable.get("sessions", {}))
+            if ch is base and ch.turntable.get("estimate"):   # the merged chunk uses the first chunk's frame
+                out.turntable["estimate"] = json.loads(json.dumps(ch.turntable["estimate"]))
         S = Tb_inv @ get_transform(ch)            # chunk internal -> base internal
         s = float(np.cbrt(abs(np.linalg.det(S[:3, :3]))))
         soff, coff = len(out.sensors), len(out.cameras)
@@ -194,7 +203,7 @@ def merge_chunks(project, idxs, label="Merged Chunk", merge_markers=True, merge_
             out.sensors.append(Sensor(sen.label, sen.width, sen.height, sen.intr.copy(), sen.fixed, sen.model))
         for i, c in enumerate(ch.cameras):
             nc = Camera(c.label, _relink(c, ch, out.dir), c.sensor + soff, enabled=c.enabled, quality=c.quality,
-                        source=c.source, frame=c.frame)
+                        source=c.source, frame=c.frame, session=c.session, angle=c.angle)
             if c.aligned:
                 nc.rvec, nc.tvec, _ = _apply_pose(c.rvec, c.tvec, S)
                 if merge_depth:
@@ -205,13 +214,22 @@ def merge_chunks(project, idxs, label="Merged Chunk", merge_markers=True, merge_
                             if suf == "":
                                 d["depth"] = (d["depth"].astype(np.float32) * s).astype(np.float16)
                             np.savez(os.path.join(out.dir, "depth", "%05d%s.npz" % (i + coff, suf)), **d)
-            mp = os.path.join(ch.dir, "masks", "%05d.png" % i)
-            if os.path.exists(mp):
-                os.makedirs(os.path.join(out.dir, "masks"), exist_ok=True)
-                shutil.copy2(mp, os.path.join(out.dir, "masks", "%05d.png" % (i + coff)))
+            for md in ("masks", "masks_align", "masks_object"):
+                mp = os.path.join(ch.dir, md, "%05d.png" % i)
+                if os.path.exists(mp):
+                    os.makedirs(os.path.join(out.dir, md), exist_ok=True)
+                    shutil.copy2(mp, os.path.join(out.dir, md, "%05d.png" % (i + coff)))
             out.cameras.append(nc)
         sp = ch.load_sparse()
         if sp is not None:
+            if out.turntable is not None:
+                # which tie points are the object itself, decided per session (each session's platter is somewhere
+                # else relative to the object, so this cannot be decided on the merged model)
+                from .turntable import object_point_ids
+                try:
+                    sp["object"] = object_point_ids(ch)[0] if ch.turntable else np.ones(len(sp["points"]), bool)
+                except Exception:
+                    sp["object"] = np.ones(len(sp["points"]), bool)
             sp_parts.append((sp, S, coff))
         if merge_markers:
             for m in ch.markers or []:
@@ -253,8 +271,11 @@ def merge_chunks(project, idxs, label="Merged Chunk", merge_markers=True, merge_
             pts.append(sp["points"] @ S[:3, :3].T + S[:3, 3]); col.append(sp["colors"])
             oc.append(sp["obs_cam"] + coff); op.append(sp["obs_pt"] + poff); uv.append(sp["obs_uv"])
             err.append(sp["obs_err"]); poff += len(sp["points"])
+        extra = {}
+        if all("object" in sp for sp, _, _ in sp_parts):
+            extra["object"] = np.concatenate([sp["object"] for sp, _, _ in sp_parts])
         out.save_sparse(points=np.concatenate(pts), colors=np.concatenate(col), obs_cam=np.concatenate(oc),
-                        obs_pt=np.concatenate(op), obs_uv=np.concatenate(uv), obs_err=np.concatenate(err))
+                        obs_pt=np.concatenate(op), obs_uv=np.concatenate(uv), obs_err=np.concatenate(err), **extra)
         e = np.concatenate(err)
         out.stats["align"] = dict(cameras=len(out.cameras), aligned=len(out.aligned_cameras()),
                                   tie_points=int(poff), projections=int(len(e)),
@@ -282,7 +303,12 @@ def merge_chunks(project, idxs, label="Merged Chunk", merge_markers=True, merge_
         out.stats["mesh"] = dict(vertices=int(off), faces=int(sum(len(f) for f in F)))
     from .sfm import region_from_sparse
     if out.load_sparse() is not None:
-        region_from_sparse(out)
+        if out.turntable:
+            from . import turntable as TT
+            TT.region(out)                        # the object of all sessions (no platters), whole height
+            TT.object_masks(out)
+        else:
+            region_from_sparse(out)
     log("Merged %d chunks into '%s': %d cameras (%d aligned)" % (len(chunks), out.label, len(out.cameras),
                                                                  len(out.aligned_cameras())))
     return out

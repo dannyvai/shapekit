@@ -48,7 +48,7 @@ class Reconstruction:
             m = img == i
             uv[m] = d["xy"][kp[m]]; rgb[m] = d["rgb"][kp[m]]
         from . import masks as MS
-        mcams = [i for i in MS.masked_cameras(ch) if i < len(ch.cameras)]
+        mcams = [i for i in MS.feature_masked_cameras(ch) if i < len(ch.cameras)]
         if mcams:                                  # masks apply to tie points: drop observations inside them
             keep = np.ones(len(img), bool)
             for i in mcams:
@@ -449,7 +449,8 @@ class Reconstruction:
                 (label, nreg, self.n, int(self.Xv.sum()), self.last_info["final_rms"], kind, _t.time() - t0))
         return last_global
 
-    def run(self, fit_intrinsics_after=6, resume=True, components=True):
+    def run(self, fit_intrinsics_after=6, resume=True, components=True, final=True):
+        """final=False: stop after registration (+ one global BA) -- a quick model, e.g. turntable pass 1."""
         last_global = self.load_checkpoint() if resume else None
         if last_global is not None:
             log("  resumed alignment checkpoint: %d cameras already registered" % self.reg.sum())
@@ -462,6 +463,9 @@ class Reconstruction:
         if components:
             log("  checking for photos that form a separate group (other video / area)...")
             self.align_components()
+        if not final:
+            self.triangulate()
+            return self.optimize(iters=10, intrinsics=True)
         log("  re-triangulating tie points with the final camera set...")
         self.triangulate()
         import time as _t
@@ -733,11 +737,17 @@ def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=1
     log("Align Photos [1/6] detecting %s features (%s accuracy) in %d photos (cached features are reused)"
         % (method, accuracy, len(chunk.cameras)))
     method = F.detect_features(chunk, accuracy, max_features, force=reset_features, method=method)
-    log("Align Photos [2/6] choosing which photo pairs to match (sequence + retrieval for loop closures)")
-    pairs = F.preselect_pairs(chunk, sequential_window, generic_k, retrieval=retrieval, cross_k=cross_k)
-    log("  %d candidate pairs" % len(pairs))
-    log("Align Photos [3/6] matching %d pairs + geometric verification (cached matches are reused)" % len(pairs))
-    F.match_features(chunk, pairs, force=reset_features)
+    turntable = bool(getattr(chunk, "turntable", None)) and any(c.session for c in chunk.cameras)
+    if turntable:
+        log("Align Photos [2/6] turntable capture: pairs are chosen by rotation angle (see step 5)")
+        if reset_features:
+            F.match_features(chunk, [], force=True)          # clear old matches; turntable step adds its own
+    else:
+        log("Align Photos [2/6] choosing which photo pairs to match (sequence + retrieval for loop closures)")
+        pairs = F.preselect_pairs(chunk, sequential_window, generic_k, retrieval=retrieval, cross_k=cross_k)
+        log("  %d candidate pairs" % len(pairs))
+        log("Align Photos [3/6] matching %d pairs + geometric verification (cached matches are reused)" % len(pairs))
+        F.match_features(chunk, pairs, force=reset_features)
     if use_markers:
         from . import markers as MK
         if reset:
@@ -752,11 +762,16 @@ def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=1
         log("Align Photos [4/6] coded targets: skipped")
         chunk.markers = [m for m in chunk.markers or [] if not m.get("auto")]
     log("Align Photos [5/6] building tracks and registering cameras (incremental SfM with bundle adjustment)")
-    rec = Reconstruction(chunk)
-    rec.load(F.load_matches(chunk))
-    if reset:
-        rec.clear_checkpoint()
-    rec.run(resume=resume and not reset)
+    if turntable:
+        from . import turntable as TT
+        rec = TT.align_turntable(chunk, Reconstruction, sequential_window=min(sequential_window, 8),
+                                 cross_k=cross_k, retrieval=retrieval)
+    else:
+        rec = Reconstruction(chunk)
+        rec.load(F.load_matches(chunk))
+        if reset:
+            rec.clear_checkpoint()
+        rec.run(resume=resume and not reset)
     log("Align Photos [6/6] saving cameras, tie points and markers...")
     st = rec.save()
     rec.clear_checkpoint()
@@ -766,6 +781,9 @@ def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=1
             st["separate_chunks"] = [c.label for c in parts]
     region_from_sparse(chunk)
     chunk.transform = None                       # new internal frame: the old transform is meaningless
+    if turntable:
+        TT.region(chunk)                         # upright along the turntable axis, whole object inside
+        TT.object_masks(chunk)                   # keep the static room out of the depth maps
     if use_markers:
         from . import markers as MK
         try:                                     # which detections are the same physical target: by 3D position

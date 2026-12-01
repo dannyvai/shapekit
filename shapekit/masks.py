@@ -4,6 +4,13 @@ Stored as chunk/masks/NNNNN.png at full photo resolution: 255 = use, 0 = ignore 
 Applied to tie points (observations inside a mask are dropped before alignment), depth maps (masked pixels
 get no depth) and texture (masked parts of a photo are never used for colour).
 
+Object masks (chunk/masks_object/) are made after turntable alignment from the tie points and apply to depth
+maps only (they keep the static room out of the dense cloud).
+
+Alignment masks (chunk/masks_align/NNNNN.png, same convention) apply to alignment only: features inside them are
+never matched. Turntable import writes them (keep = what turns with the platter, see turntable.py). They are
+deliberately not used for depth maps / texture: they are made for matching and may miss thin parts of the object.
+
 AI masks: semantic segmentation (torchvision DeepLabV3, COCO/VOC classes) of people, vehicles and animals --
 the things that move on a site and break matching / ghost in textures.
 """
@@ -57,11 +64,72 @@ def masked_cameras(chunk):
     return [i for i in range(len(chunk.cameras)) if has_mask(chunk, i)]
 
 
+def align_mask_path(chunk, i):
+    return os.path.join(chunk.dir, "masks_align", "%05d.png" % i)
+
+
+def has_align_mask(chunk, i):
+    return os.path.exists(align_mask_path(chunk, i))
+
+
+def save_align_mask(chunk, i, keep):
+    os.makedirs(os.path.join(chunk.dir, "masks_align"), exist_ok=True)
+    cv2.imwrite(align_mask_path(chunk, i), np.asarray(keep, bool).astype(np.uint8) * 255)
+
+
+def load_align_mask(chunk, i, size=None):
+    """Bool keep-mask of the alignment mask alone (or None)."""
+    p = align_mask_path(chunk, i)
+    m = cv2.imread(p, cv2.IMREAD_GRAYSCALE) if os.path.exists(p) else None
+    if m is None:
+        return None
+    if size is not None and (m.shape[1], m.shape[0]) != tuple(size):
+        m = cv2.resize(m, tuple(size), interpolation=cv2.INTER_NEAREST)
+    return m >= 128
+
+
+def load_feature_mask(chunk, i, size=None):
+    """Keep-mask for features / tie points: the photo mask AND the alignment mask (None if neither exists)."""
+    a, b = load_mask(chunk, i, size), load_align_mask(chunk, i, size)
+    if a is None or b is None:
+        return a if b is None else b
+    return a & b
+
+
+def object_mask_path(chunk, i):
+    return os.path.join(chunk.dir, "masks_object", "%05d.png" % i)
+
+
+def save_object_mask(chunk, i, keep):
+    os.makedirs(os.path.join(chunk.dir, "masks_object"), exist_ok=True)
+    cv2.imwrite(object_mask_path(chunk, i), np.asarray(keep, bool).astype(np.uint8) * 255)
+
+
+def load_depth_mask(chunk, i, size=None):
+    """Keep-mask for depth maps: the photo mask AND the object mask (None if neither exists). Object masks are
+    made after turntable alignment from the tie points (turntable.object_masks): they keep the room out of the
+    depth maps."""
+    a = load_mask(chunk, i, size)
+    p = object_mask_path(chunk, i)
+    b = cv2.imread(p, cv2.IMREAD_GRAYSCALE) if os.path.exists(p) else None
+    if b is not None:
+        if size is not None and (b.shape[1], b.shape[0]) != tuple(size):
+            b = cv2.resize(b, tuple(size), interpolation=cv2.INTER_NEAREST)
+        b = b >= 128
+    if a is None or b is None:
+        return a if b is None else b
+    return a & b
+
+
+def feature_masked_cameras(chunk):
+    return [i for i in range(len(chunk.cameras)) if has_mask(chunk, i) or has_align_mask(chunk, i)]
+
+
 def keep_points(chunk, i, uv):
-    """Bool per pixel coordinate (N,2): True where not masked (or no mask)."""
+    """Bool per pixel coordinate (N,2): True where not masked (or no mask). Photo masks and alignment masks."""
     cam = chunk.cameras[i]
     sen = chunk.sensors[cam.sensor]
-    m = load_mask(chunk, i, (sen.width, sen.height))
+    m = load_feature_mask(chunk, i, (sen.width, sen.height))
     if m is None:
         return np.ones(len(uv), bool)
     x = np.clip(np.round(uv[:, 0]).astype(int), 0, sen.width - 1)

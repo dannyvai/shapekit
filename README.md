@@ -145,6 +145,46 @@ The layout follows Metashape:
 - **Workflow menu:** every processing step with Metashape-like dialogs, run in the background. The log appears in
   the Console pane.
 
+## Turntable capture (object turns, camera stays)
+
+For small objects on a turntable (motorised or turned by hand), with the camera on a tripod or hand-held.
+
+```bat
+uv run python -m shapekit add-video projects\vase vase.mp4 --turntable                    :: turned by hand
+uv run python -m shapekit add-video projects\vase vase.mp4 --turntable --rev-seconds 24   :: motorised, 24 s per turn
+uv run python -m shapekit align projects\vase
+uv run python -m shapekit process projects\vase --video vase.mp4 --turntable              :: everything in one go
+```
+
+GUI: **Workflow > Import Turntable Video…**, then Align Photos as usual.
+
+What changes compared with a normal video:
+
+- **The room is masked out of alignment.** It does not turn with the object, and if it were matched, alignment
+  would lock onto it (all cameras in one spot). Every keyframe gets an alignment mask of what turns with the
+  platter. Camera shake is removed first, using the image border, so a hand-held camera is fine. These masks are
+  in `masks_align\` and only affect alignment.
+- **Keyframes follow the object's rotation**, not image motion. Fast turning gets more keyframes, pauses get none.
+- **Alignment matches by rotation angle.** With a known speed, the angles are known. When the turntable is turned
+  by hand, a first pass matches only neighbouring keyframes (they cannot confuse two sides of a symmetric object)
+  and estimates the angles. The second pass adds every pair within 40° of rotation and closes the loop across
+  0/360°. Cameras that don't fit one rotation axis are removed. The angle of every photo is shown in the Photos
+  pane.
+- **Depth maps get the object only.** After alignment, object masks are made from the tie points (`masks_object\`,
+  thin parts included). The region is set upright along the turntable axis around the whole object.
+
+**The bottom of the object (flipped sessions):** align the upright video, then right-click the chunk >
+**Add Flipped Session…** and import the video of the object lying on its side. Align it, then right-click >
+**Align Sessions**. The sessions are joined using the object alone (the platter moved relative to the object), and
+a quality report is shown. Finish with **Merge Chunks** and build depth maps, mesh and texture on the merged
+chunk. CLI: `chunks PROJECT align 0 1 --by object`, then `chunks PROJECT merge 0 1`.
+
+Capture tips: a textured platter top helps (newspaper, a few stones). Keep the object in the middle of the frame
+and let the room show at the top and sides of the image. For the flipped session, lay the object on its side
+rather than fully upside down, so the two sessions share a lot of surface. Symmetric objects (four identical
+sides) are handled by the angle-aware matching. A plain, untextured symmetric object still needs markers or
+texture on it.
+
 ## Markers, coded targets and scale
 
 ```bat
@@ -251,6 +291,7 @@ Run from the repo root; every `.bat` writes its log next to itself. All tests wo
 | Folder | Script | What it checks |
 |---|---|---|
 | `tests\` | `roadmap_selftest.bat` | PatchMatch vs ground truth, fisheye, masks, mesh tools, multiband texture, chunks, mixed-precision BA |
+| | `turntable_test.bat VIDEO` | Turntable video: masks, two-pass alignment (no symmetric jumps), sessions join, depth |
 | | `gui_selftest.bat` | Drives the real GUI with mouse events (selection, region, markers, masks, chunks), screenshots |
 | | `feature_test.bat` | GPU rasteriser / texture visibility, SALAD retrieval |
 | | `mixed_depth_test.bat` | Depth maps with portrait + landscape neighbours |

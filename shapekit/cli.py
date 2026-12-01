@@ -3,6 +3,7 @@
   python -m shapekit process  PROJECT --video a.mp4 b.mp4 [--photos DIR] [--preset balanced]
   python -m shapekit new      PROJECT
   python -m shapekit add-video  PROJECT VIDEO [VIDEO ...]
+  python -m shapekit add-video  PROJECT VIDEO --turntable [--rev-seconds 20 | --deg-per-s 18] [--session upright]
   python -m shapekit add-photos PROJECT PATH  [PATH ...]
   python -m shapekit quality  PROJECT [--disable-below 0.5]
   python -m shapekit align    PROJECT [--accuracy high] [--keypoints 10000]
@@ -20,7 +21,7 @@
   python -m shapekit close-holes PROJECT [--max-edges 200]
   python -m shapekit flythrough PROJECT [--pattern orbit|helix|flyover|reveal|topdown|capture] [--seconds 20]
   python -m shapekit chunks   PROJECT list | add [--label L] | duplicate I | remove I
-                              | align REF I [I ...] [--by markers|cameras] | merge I I [...] [--label L]
+                              | align REF I [I ...] [--by markers|cameras|object] | merge I I [...] [--label L]
 """
 import argparse
 import os
@@ -75,16 +76,50 @@ def cmd_new(a):
     Project.create(a.project); log("created %s" % a.project)
 
 
+def turntable_speed(a):
+    """deg/s from --deg-per-s or --rev-seconds (0 = unknown, e.g. turned by hand)."""
+    if getattr(a, "deg_per_s", None):
+        return float(a.deg_per_s)
+    if getattr(a, "rev_seconds", None):
+        return 360.0 / float(a.rev_seconds)
+    return 0.0
+
+
+def import_videos(p, ch, videos, a):
+    """Import videos into the chunk: normal (moving camera) or turntable (--turntable)."""
+    for k, v in enumerate(expand_videos(videos)):
+        t = time.time()
+        if getattr(a, "turntable", False):
+            from .turntable import import_turntable_video
+            ses = a.session if (a.session and k == 0) else (a.session + "_%d" % (k + 1) if a.session else None)
+            n = import_turntable_video(ch, v, session=ses, step_deg=a.step_deg, deg_per_s=turntable_speed(a),
+                                       direction=a.direction, shift=a.tt_shift)
+        else:
+            from .video import import_video
+            n = import_video(ch, v, overlap_shift=a.shift, max_gap_s=a.max_gap,
+                             min_sharpness=getattr(a, "min_sharpness", 0.7))
+            ch.add_log("Import Video", time.time() - t, video=os.path.basename(v), frames=n)
+        p.save()
+
+
+def add_turntable_args(s):
+    g = s.add_argument_group("turntable (the object turns, the camera stays)")
+    g.add_argument("--turntable", action="store_true",
+                   help="turntable video: only what turns is used for alignment (the room is masked out)")
+    g.add_argument("--session", default=None, help="name of this pose of the object (default: video name)")
+    g.add_argument("--deg-per-s", type=float, default=None, help="turntable speed (motorised turntable)")
+    g.add_argument("--rev-seconds", type=float, default=None, help="seconds per full turn (alternative to --deg-per-s)")
+    g.add_argument("--direction", default="ccw", choices=["ccw", "cw"], help="turn direction seen from above")
+    g.add_argument("--step-deg", type=float, default=4.0, help="one keyframe per this many degrees of rotation")
+    g.add_argument("--tt-shift", type=float, default=0.015,
+                   help="fallback when the rotation cannot be measured: keyframe once the turning part moved this "
+                        "fraction of the image width")
+
+
 def cmd_add_video(a):
-    from .video import import_video
     p = Project.open(a.project) if os.path.exists(os.path.join(a.project, Project.FILE)) else Project.create(a.project)
     ch = p.chunk(a.chunk)
-    for v in expand_videos(a.videos):
-        t = time.time()
-        n = import_video(ch, v, overlap_shift=a.shift, max_gap_s=a.max_gap,
-                             min_sharpness=getattr(a, "min_sharpness", 0.7))
-        ch.add_log("Import Video", time.time() - t, video=os.path.basename(v), frames=n)
-        p.save()
+    import_videos(p, ch, a.videos, a)
 
 
 def cmd_add_photos(a):
@@ -305,13 +340,7 @@ def cmd_process(a):
     p = Project.open(a.project); ch = p.chunk(a.chunk)
     t_all = time.time()
     if a.video and not ch.cameras:
-        from .video import import_video
-        for v in expand_videos(a.video):
-            t = time.time()
-            n = import_video(ch, v, overlap_shift=a.shift, max_gap_s=a.max_gap,
-                             min_sharpness=getattr(a, "min_sharpness", 0.7))
-            ch.add_log("Import Video", time.time() - t, video=os.path.basename(v), frames=n)
-            p.save()
+        import_videos(p, ch, a.video, a)
     if a.photos and not any(c.source is None for c in ch.cameras):
         from .video import add_photos, estimate_image_quality
         add_photos(ch, a.photos); estimate_image_quality(ch); p.save()
@@ -473,6 +502,7 @@ def main(argv=None):
     s.add_argument("--max-gap", type=float, default=1.5, help="max seconds between keyframes")
     s.add_argument("--min-sharpness", type=float, default=0.7,
                    help="skip motion-blurred frames: minimum sharpness relative to nearby frames (0-1, 0 = off)")
+    add_turntable_args(s)
     s = sp("add-photos", cmd_add_photos); s.add_argument("paths", nargs="+")
     s = sp("quality", cmd_quality); s.add_argument("--disable-below", type=float, default=0.5)
     s = sp("align", cmd_align)
@@ -531,7 +561,8 @@ def main(argv=None):
     s = sp("chunks", cmd_chunks)
     s.add_argument("action", choices=["list", "add", "duplicate", "remove", "align", "merge"])
     s.add_argument("idx", nargs="*", type=int); s.add_argument("--label", default=None)
-    s.add_argument("--by", default="markers", choices=["markers", "cameras"])
+    s.add_argument("--by", default="markers", choices=["markers", "cameras", "object"],
+                   help="object = turntable sessions (the same object in another pose), joined by the object alone")
     s.add_argument("--mesh", action="store_true", help="merge: also merge meshes")
     s = sp("export", cmd_export)
     s.add_argument("--model"); s.add_argument("--points"); s.add_argument("--colmap")
@@ -583,6 +614,7 @@ def main(argv=None):
     s.add_argument("--shift", type=float, default=0.08); s.add_argument("--max-gap", type=float, default=1.5)
     s.add_argument("--min-sharpness", type=float, default=0.7,
                    help="skip motion-blurred frames: minimum sharpness relative to nearby frames (0-1, 0 = off)")
+    add_turntable_args(s)
     s.add_argument("--workers", type=int, default=None); s.add_argument("--no-cloud", action="store_true")
     s.add_argument("--features", default="auto", choices=["auto", "sift", "superpoint", "aliked", "disk"])
     s.add_argument("--no-split", action="store_true", help="photo groups that cannot be joined to the main model are dropped instead of becoming new chunks")
