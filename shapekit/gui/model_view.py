@@ -1,5 +1,6 @@
 """3D Model view (PyVista/VTK): tie points, dense cloud, mesh (shaded / coloured / textured), cameras,
-markers, region box editing, rectangle + free-form selection, point picking and measurement."""
+markers, region box editing, rectangle + free-form selection, point picking and measurement, and a
+draggable section (cross-section) plane."""
 import os
 import numpy as np
 
@@ -15,12 +16,15 @@ from ..io import read_ply                              # noqa: E402
 
 DISPLAY_MODES = ["Tie points", "Point cloud", "Mesh (shaded)", "Mesh (colours)", "Mesh (textured)"]
 
+CLIP_ACTORS = ("tie", "dense", "mesh", "sel")    # layers cut by the section plane
+
 
 class ModelView(QWidget):
     picked = Signal(object)            # np.array(3) world(internal) point, emitted in pick/measure modes
     selection_changed = Signal(str, int)
     region_changed = Signal(object)    # region dict
     camera_clicked = Signal(int)
+    section_changed = Signal(object)   # dict(offset, width, height) or None when the section is off
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -45,6 +49,9 @@ class ModelView(QWidget):
         self._lasso_actor = None
         self._box = None
         self.measure_pts = []
+        self._sec = None                # section plane: dict(origin, normal, mode, thickness)
+        self._sec_widget = None
+        self._sec_parallel = False
         from .view_cube import ViewCube
         self.view_cube = ViewCube(self.plotter, self._model_frame)   # orientation cube, top-right corner
         self._cube_press = None
@@ -55,7 +62,12 @@ class ModelView(QWidget):
     def set_chunk(self, chunk, reset_camera=False):
         self.chunk = chunk
         self.data, self.sel = {}, {}
+        sec = self._sec is not None
+        if sec:
+            self._remove_section_widget()
         self.reload(reset_camera=reset_camera)
+        if sec and chunk is not None:
+            self._section_widget(); self.plotter.render()
 
     def _load(self, layer):
         ch = self.chunk
@@ -99,7 +111,8 @@ class ModelView(QWidget):
     # ------------------------------------------------------------------ drawing
     def reload(self, reset_camera=False):
         pl = self.plotter
-        for name in ("tie", "dense", "mesh", "sel", "cams", "cam_sel", "region", "markers", "measure"):
+        for name in ("tie", "dense", "mesh", "sel", "cams", "cam_sel", "region", "markers", "measure",
+                     "section_profile"):
             pl.remove_actor(name, render=False)
         ch = self.chunk
         if ch is None:
@@ -153,6 +166,8 @@ class ModelView(QWidget):
             self._draw_region()
         if self.show_markers:
             self._draw_markers()
+        if self._sec is not None:
+            self._apply_section(); self._draw_section_profile()
         if reset_camera:
             self.reset_view()
         pl.render()
@@ -368,6 +383,251 @@ class ModelView(QWidget):
                 self._draw_region()
             pl.render()
 
+    # ------------------------------------------------------------------ section plane
+    def section_active(self):
+        return self._sec is not None
+
+    def _scene_bounds(self):
+        ch = self.chunk
+        if ch is not None and ch.region:
+            c = edit.region_corners(ch.region)
+            lo, hi = c.min(0), c.max(0)
+        else:
+            b = self.plotter.bounds
+            lo, hi = np.array(b[0::2], float), np.array(b[1::2], float)
+        return lo, hi
+
+    def set_section(self, on):
+        """Section plane: everything on the far side of the plane (against its arrow) is hidden, so you see
+        the model cut open; the cut outline is drawn in yellow. Drag the plane to slide it along its normal,
+        drag the arrow to tilt it, drag the centre ball to move it freely."""
+        pl = self.plotter
+        if on and self._sec is None and self.chunk is not None:
+            lo, hi = self._scene_bounds()
+            R = self._model_frame()
+            o = np.array(self.chunk.region["center"], float) if self.chunk.region else (lo + hi) / 2
+            n = np.array(R[0] if R is not None else (1.0, 0, 0), float)
+            self._sec = dict(origin=o, normal=n / np.linalg.norm(n), mode="clip",
+                             thickness=max(self.scene_extent() * 0.01, 1e-9))
+            self._section_widget()
+            self._apply_section(); self._draw_section_profile(); pl.render()
+        elif not on and self._sec is not None:
+            self._remove_section_widget()
+            self._sec = None
+            self._apply_section()
+            pl.remove_actor("section_profile", render=False)
+            if self._sec_parallel:
+                pl.disable_parallel_projection(); self._sec_parallel = False
+            self.section_changed.emit(None)
+            pl.render()
+
+    def _section_widget(self):
+        s = self._sec
+        lo, hi = self._scene_bounds()
+        w = vtk.vtkImplicitPlaneWidget()
+        w.SetInteractor(self.plotter.iren.interactor)
+        w.SetDefaultRenderer(self.plotter.renderer); w.SetCurrentRenderer(self.plotter.renderer)
+        w.SetPlaceFactor(1.2)
+        w.PlaceWidget([lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]])
+        w.SetOrigin(*s["origin"]); w.SetNormal(*s["normal"])
+        w.OutlineTranslationOff(); w.ScaleEnabledOff(); w.TubingOff()
+        w.GetOutlineProperty().SetOpacity(0.0)
+        w.SetDrawPlane(True)
+        for prop, op in ((w.GetPlaneProperty(), 0.06), (w.GetSelectedPlaneProperty(), 0.14)):
+            prop.SetColor(1.0, 0.85, 0.2); prop.SetOpacity(op)
+        w.GetEdgesProperty().SetColor(1.0, 0.85, 0.2)
+        w.GetNormalProperty().SetColor(1.0, 0.85, 0.2)
+        w.AddObserver(vtk.vtkCommand.InteractionEvent, self._on_section_drag)
+        w.AddObserver(vtk.vtkCommand.EndInteractionEvent, self._on_section_release)
+        w.On()
+        self._sec_widget = w
+
+    def _remove_section_widget(self):
+        if self._sec_widget is not None:
+            self._sec_widget.Off(); self._sec_widget.SetInteractor(None)
+            self._sec_widget = None
+
+    def _read_widget(self):
+        p = vtk.vtkPlane(); self._sec_widget.GetPlane(p)
+        n = np.array(p.GetNormal(), float)
+        self._sec["origin"] = np.array(p.GetOrigin(), float)
+        self._sec["normal"] = n / max(np.linalg.norm(n), 1e-12)
+
+    def _live_profile(self):
+        """Small models get the outline recomputed while dragging; big ones only when the mouse is released."""
+        d = self.data.get(self.target)
+        if not d:
+            return False
+        return (len(d["F"]) if self.target == "mesh" else len(d["P"])) <= 400_000
+
+    def _on_section_drag(self, w, ev):
+        if self._sec is None:
+            return
+        self._read_widget(); self._apply_section()
+        if self._live_profile():
+            self._draw_section_profile()
+        else:
+            a = self.plotter.actors.get("section_profile")
+            if a is not None:
+                a.SetVisibility(False)
+
+    def _on_section_release(self, w, ev):
+        if self._sec is None:
+            return
+        self._read_widget(); self._apply_section(); self._draw_section_profile(); self.plotter.render()
+
+    @staticmethod
+    def _vplane(o, n):
+        p = vtk.vtkPlane(); p.SetOrigin(*o); p.SetNormal(*n)
+        return p
+
+    def _apply_section(self):
+        """GPU clipping planes on the model actors (instant, also for textured meshes and huge clouds).
+        clip = keep the side the arrow points to; slab = keep only a slice of the given thickness."""
+        s = self._sec
+        planes = []
+        if s is not None:
+            o, n = s["origin"], s["normal"]
+            if s["mode"] == "slab":
+                h = s["thickness"] / 2
+                planes = [self._vplane(o - n * h, n), self._vplane(o + n * h, -n)]
+            else:
+                planes = [self._vplane(o, n)]
+        for name in CLIP_ACTORS:
+            a = self.plotter.actors.get(name)
+            if a is None:
+                continue
+            m = a.GetMapper(); m.RemoveAllClippingPlanes()
+            for p in planes:
+                m.AddClippingPlane(p)
+
+    def _section_poly(self, d):
+        if "_poly" not in d:
+            d["_poly"] = pv.PolyData(d["V"].astype(np.float32),
+                                     np.hstack([np.full((len(d["F"]), 1), 3), d["F"]]).ravel())
+        return d["_poly"]
+
+    def section_profile(self):
+        """Points of the current cut: (N,3) array (outline vertices for a mesh, the points within the slice
+        thickness for a cloud), or None."""
+        s = self._sec
+        if s is None:
+            return None, None
+        o, n = s["origin"], s["normal"]
+        if self.target == "mesh":
+            d = self._load("mesh")
+            if not d:
+                return None, None
+            cut = self._section_poly(d).slice(normal=tuple(n), origin=tuple(o), generate_triangles=False)
+            return (cut if cut.n_points else None), "lines"
+        d = self._load(self.target)
+        if not d:
+            return None, None
+        P = d["P"]
+        m = np.abs((P - o) @ n) <= s["thickness"] / 2
+        return (P[m] if m.any() else None), "points"
+
+    def _plane_axes(self):
+        n = self._sec["normal"]
+        R = self._model_frame()
+        cands = list(R[::-1]) if R is not None else [np.array([0, 0, 1.0]), np.array([0, 1.0, 0])]
+        up = max(cands, key=lambda a: 1 - abs(float(np.dot(a, n))))     # model axis most in-plane
+        v = up - n * np.dot(up, n); v /= np.linalg.norm(v)
+        u = np.cross(v, n)
+        return u, v
+
+    def _draw_section_profile(self):
+        pl = self.plotter
+        pl.remove_actor("section_profile", render=False)
+        s = self._sec
+        if s is None:
+            return
+        prof, kind = self.section_profile()
+        info = dict(offset=None, width=None, height=None, origin=s["origin"], normal=s["normal"])
+        if self.chunk is not None and self.chunk.region:
+            info["offset"] = float(np.dot(s["origin"] - np.array(self.chunk.region["center"]), s["normal"]))
+        if prof is not None:
+            if kind == "lines":
+                a = pl.add_mesh(prof, color="#ffe14d", line_width=3, name="section_profile", pickable=False,
+                                reset_camera=False, lighting=False)
+                P = np.asarray(prof.points)
+            else:
+                P = prof
+                show = P[:: max(1, len(P) // 1_000_000)]
+                a = pl.add_points(pv.PolyData(np.asarray(show, np.float32)), color="#ffe14d", point_size=3,
+                                  name="section_profile", pickable=False, reset_camera=False)
+            # keep the outline on top of the surfaces it lies on
+            mp = a.GetMapper()
+            mp.SetResolveCoincidentTopologyToPolygonOffset()
+            mp.SetRelativeCoincidentTopologyLineOffsetParameters(-2, -2)
+            mp.SetRelativeCoincidentTopologyPointOffsetParameter(-2)
+            u, v = self._plane_axes()
+            pu, pv_ = P @ u, P @ v
+            info["width"] = float(pu.max() - pu.min()); info["height"] = float(pv_.max() - pv_.min())
+        self.section_changed.emit(info)
+
+    def _sync_section(self):
+        s = self._sec
+        if self._sec_widget is not None:
+            self._sec_widget.SetNormal(*s["normal"]); self._sec_widget.SetOrigin(*s["origin"])
+            self._read_widget()            # the widget keeps the origin inside its box
+        self._apply_section(); self._draw_section_profile(); self.plotter.render()
+
+    def section_align(self, axis):
+        """Plane perpendicular to the model's X / Y / Z axis (region frame), through its current origin."""
+        if self._sec is None:
+            self.set_section(True)
+        if self._sec is None:
+            return
+        R = self._model_frame()
+        if R is None:
+            R = np.eye(3)
+        n = np.array(R["xyz".index(axis)], float)
+        if np.dot(n, self._sec["normal"]) < 0:      # same axis again: keep the flipped side
+            n = -n
+        self._sec["normal"] = n / np.linalg.norm(n)
+        self._sync_section()
+
+    def section_flip(self):
+        if self._sec is not None:
+            self._sec["normal"] = -self._sec["normal"]; self._sync_section()
+
+    def section_step(self, k):
+        """Slide the plane along its normal by k steps (one step = the slice thickness)."""
+        if self._sec is not None:
+            self._sec["origin"] = self._sec["origin"] + self._sec["normal"] * self._sec["thickness"] * k
+            self._sync_section()
+
+    def section_set_mode(self, mode):
+        if self._sec is not None:
+            self._sec["mode"] = mode; self._sync_section()
+
+    def section_set_thickness(self, t):
+        if self._sec is not None and t > 0:
+            self._sec["thickness"] = float(t); self._sync_section()
+
+    def section_look(self):
+        """Look straight at the cut face (orthographic), like a drawing's section view."""
+        s = self._sec
+        if s is None:
+            return
+        o, n = s["origin"], s["normal"]
+        e = self.scene_extent()
+        u, v = self._plane_axes()
+        c, half_w, half_h = o, 0.5 * e, 0.5 * e
+        prof, kind = self.section_profile()
+        if prof is not None:                       # frame the cut itself, not the whole region
+            P = np.asarray(prof.points if kind == "lines" else prof, float)
+            pu, pv_ = (P - o) @ u, (P - o) @ v
+            c = o + u * (pu.max() + pu.min()) / 2 + v * (pv_.max() + pv_.min()) / 2
+            half_w, half_h = max((pu.max() - pu.min()) / 2, 1e-6), max((pv_.max() - pv_.min()) / 2, 1e-6)
+        aspect = self.iw.width() / max(self.iw.height(), 1)
+        cam = self.plotter.camera
+        cam.focal_point = tuple(c); cam.position = tuple(c - n * 1.5 * e); cam.up = tuple(v)
+        self.plotter.enable_parallel_projection(); self._sec_parallel = True
+        cam.parallel_scale = 1.1 * max(half_h, half_w / aspect)
+        self.plotter.reset_camera_clipping_range(); self.plotter.render()
+
     # ------------------------------------------------------------------ picking / measuring
     def pick_at(self, x, y):
         dpr = self.iw.devicePixelRatioF()
@@ -461,6 +721,7 @@ class ModelView(QWidget):
         return False
 
     def close(self):
+        self._remove_section_widget()
         try:
             self.plotter.close()
         except Exception:

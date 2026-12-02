@@ -142,8 +142,71 @@ The layout follows Metashape:
 - **Reference pane:** Detect markers, Guided placement, Import CSV, Add scale bar (select two markers), and
   Update, which fits the coordinate system. Errors are shown per marker and per scale bar.
 - **Tools:** Add Marker (`M`) clicks on the model; the Ruler (`U`) measures distances in metres once scaled.
+- **Section plane (`X`):** cut the model with a plane you drag through it to see its cross-section, and export
+  the cut as DXF or CSV. See [Section plane](#section-plane-cross-sections) below.
 - **Workflow menu:** every processing step with Metashape-like dialogs, run in the background. The log appears in
   the Console pane.
+
+## Section plane (cross-sections)
+
+A 3D model is hard to read from the outside: overhangs, wall thickness, the depth of a hole or the profile of a
+hull are hidden. The section plane cuts the model open so you can see its shape in cross-section.
+
+Turn it on with **`X`**, the **Section Plane** button on the toolbar, or *View → Section → Section Plane*. A
+yellow plane appears through the centre of the region, perpendicular to the model's X axis.
+
+- Everything **behind** the plane is hidden; the side the plane's **arrow** points to is kept.
+- The line where the plane cuts the model is drawn in **yellow**. For point clouds and tie points, the points
+  within the slice thickness of the plane are drawn in yellow.
+- Works in every display mode (tie points, point cloud, mesh shaded / colours / textured), and keeps working
+  when you switch modes. Hiding is done on the graphics card, so it stays smooth on very large models.
+
+**Moving the plane with the mouse** (in Navigate mode):
+
+| Drag | Does |
+|---|---|
+| The plane surface | Slides it along its normal, through the model |
+| The arrow | Tilts the plane to any angle |
+| The ball in the middle | Moves the plane freely |
+| Anywhere else | Rotates / pans / zooms the view as usual |
+
+On small models the yellow outline follows the plane while you drag; on large ones it is redrawn when you
+release the mouse.
+
+**Keys** (also in *View → Section*; any of them turns the section on if it is off):
+
+| Key | Action |
+|---|---|
+| `X` | Section plane on / off |
+| `Shift+X` | Plane perpendicular to the model's X axis |
+| `Shift+Y` | Plane perpendicular to the model's Y axis |
+| `Shift+Z` | Plane perpendicular to the model's Z axis (a horizontal cut, like a floor plan or a waterline) |
+| `]` / `[` | Step the plane forward / back along its arrow by one step |
+| `Shift+F` | Flip: keep the other half |
+| `Shift+S` | **Thin Slice Only**: show only a slab of the given thickness around the plane, both sides hidden. The clearest view for point clouds |
+| `Shift+V` | **Look at Section**: look straight at the cut with an orthographic camera, zoomed to fit it, like a section drawing |
+
+The model axes are the axes of the region box (the same ones the Top / Front / Side views and the view cube use).
+Choosing the same axis again keeps the side you flipped to.
+
+*View → Section → Slice Thickness / Step…* sets both the slice thickness (for Thin Slice Only and the yellow
+points of a point cloud) and the step size of `[` / `]`, in metres once the model is scaled (model units
+otherwise). The default is 1% of the region diagonal.
+
+**Status bar:** while the section is on it shows the plane's offset from the region centre and the size of the
+cut (width × height, measured in the plane), in metres once scaled.
+
+**Look at Section** switches to an orthographic (no perspective) camera so distances on screen are true to scale.
+Rotate to get back to a normal 3D view; turning the section off returns to the perspective camera.
+
+**Export:** *File → Export → Export Section Outline…* saves the current cut:
+
+- **DXF**: 2D drawing in the section plane, in real units (metres once scaled). A mesh cut is saved as line
+  segments, a point cloud cut as points, on layer `SECTION`. Opens in Rhino, AutoCAD, QCAD, etc.
+- **CSV**: the 3D points of the cut (`x,y,z`) in the project's coordinate system, the same as the other exports.
+
+Typical uses: checking wall thickness and holes in a scanned object, the profile of a rock, wall or trench at a
+site, hull stations and waterlines of a boat, or making sure a mesh is closed and has no hidden inner layers.
 
 ## Turntable capture (object turns, camera stays)
 
@@ -292,7 +355,7 @@ Run from the repo root; every `.bat` writes its log next to itself. All tests wo
 |---|---|---|
 | `tests\` | `roadmap_selftest.bat` | PatchMatch vs ground truth, fisheye, masks, mesh tools, multiband texture, chunks, mixed-precision BA |
 | | `turntable_test.bat VIDEO` | Turntable video: masks, two-pass alignment (no symmetric jumps), sessions join, depth |
-| | `gui_selftest.bat` | Drives the real GUI with mouse events (selection, region, markers, masks, chunks), screenshots |
+| | `gui_selftest.bat` | Drives the real GUI with mouse events (selection, region, markers, masks, chunks, section plane), screenshots |
 | | `feature_test.bat` | GPU rasteriser / texture visibility, SALAD retrieval |
 | | `mixed_depth_test.bat` | Depth maps with portrait + landscape neighbours |
 | | `gpu_test.bat` | One-time setup + end-to-end GPU run on one clip |

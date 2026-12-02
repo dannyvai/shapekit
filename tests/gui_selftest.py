@@ -220,6 +220,26 @@ def main(src):
         return "picked %d points" % len(pts)
     step("ruler", measure)
 
+    def section():
+        res = []
+        for disp in ("Mesh (textured)", "Point cloud"):
+            w.set_display(disp)
+            w.a_section.setChecked(True); w.toggle_section()
+            assert w.model.section_active()
+            w.model.section_align("z"); w.model.section_step(3)
+            prof, kind = w.model.section_profile()
+            n = 0 if prof is None else (prof.n_points if kind == "lines" else len(prof))
+            shot("09b_section_%s" % disp.split()[0].lower())
+            w.a_section_slab.setChecked(True); w._section_slab()
+            w.model.section_align("x"); w.model.section_look()
+            shot("09c_section_slab_%s" % disp.split()[0].lower())
+            res.append("%s: %d %s, %s" % (disp, n, kind, w.status_lbl.text().split("   (")[0]))
+            w.a_section.setChecked(False); w.toggle_section()
+            assert not w.model.section_active() and not w.model.plotter.actors["mesh" if "Mesh" in disp else "dense"].GetMapper().GetClippingPlanes().GetNumberOfItems()
+        w.reset_view() if hasattr(w, "reset_view") else w.model.reset_view()
+        return " | ".join(res)
+    step("section plane", section)
+
     def pick_marker():
         w.set_tool("pick")
         W, H = w.model.iw.width(), w.model.iw.height()

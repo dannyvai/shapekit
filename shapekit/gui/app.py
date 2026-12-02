@@ -74,6 +74,7 @@ class MainWindow(QMainWindow):
         self.model.picked.connect(self._picked)
         self.model.selection_changed.connect(lambda layer, n: self.status("%s selected: %s" % (layer, "{:,}".format(n))))
         self.model.region_changed.connect(lambda r: self.save())
+        self.model.section_changed.connect(self._section_status)
 
         if project_dir:
             self.open_project(project_dir)
@@ -113,6 +114,8 @@ class MainWindow(QMainWindow):
         self._act(ex, "Export Tie Points…", lambda: self.export_points("sparse"))
         self._act(ex, "Export Cameras (COLMAP)…", self.export_cameras)
         self._act(ex, "Export Markers (CSV)…", self.export_markers)
+        self._act(ex, "Export Section Outline…", self.export_section,
+                  tip="Save the current section cut as DXF (2D, in the section plane) or CSV (3D points)")
         self._act(ex, "Fly-through Video…", self.flythrough)
         self._act(m, "Generate Report", self.report)
         self._act(m, "Show Project Log", self.show_project_log,
@@ -199,6 +202,26 @@ class MainWindow(QMainWindow):
                                 tip="Orientation cube in the corner: click a face, edge or corner to look from there")
         self.a_cube.setChecked(self.settings.value("view_cube", "true") in (True, "true", "1"))
         self.model.set_view_cube(self.a_cube.isChecked())
+        v.addSeparator()
+        sm = v.addMenu("Section")
+        self.a_section = self._act(sm, "Section Plane", self.toggle_section, "X", checkable=True,
+                                   tip="Cut the model with a plane you can drag, to see its cross-section")
+        sm.addSeparator()
+        self._act(sm, "Perpendicular to X", lambda: self._section_do(lambda: self.model.section_align("x")), "Shift+X")
+        self._act(sm, "Perpendicular to Y", lambda: self._section_do(lambda: self.model.section_align("y")), "Shift+Y")
+        self._act(sm, "Perpendicular to Z (horizontal)", lambda: self._section_do(lambda: self.model.section_align("z")),
+                  "Shift+Z")
+        self._act(sm, "Flip Side", lambda: self._section_do(self.model.section_flip), "Shift+F",
+                  tip="Show the other half of the model")
+        self._act(sm, "Move Forward", lambda: self._section_do(lambda: self.model.section_step(1)), "]",
+                  tip="Slide the plane one step (= slice thickness) along its arrow")
+        self._act(sm, "Move Back", lambda: self._section_do(lambda: self.model.section_step(-1)), "[")
+        sm.addSeparator()
+        self.a_section_slab = self._act(sm, "Thin Slice Only", self._section_slab, "Shift+S", checkable=True,
+                                        tip="Show only a thin slice around the plane (best for point clouds)")
+        self._act(sm, "Slice Thickness / Step…", self._section_thickness)
+        self._act(sm, "Look at Section", lambda: self._section_do(self.model.section_look), "Shift+V",
+                  tip="Look straight at the cut, orthographic (rotate to return to a normal 3D view)")
 
         tb = QToolBar("Tools"); tb.setObjectName("tools"); self.addToolBar(tb)
         self.mode_group = QActionGroup(self)
@@ -218,6 +241,7 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         self.a_region_edit = self._act(tb, "Edit Region", self.toggle_region_edit, "B", checkable=True,
                                        tip="Move / scale / rotate the reconstruction bounding box")
+        tb.addAction(self.a_section)
         tb.addSeparator()
         self.display_box = QComboBox(); self.display_box.addItems(DISPLAY_MODES)
         self.display_box.setCurrentText(self.model.display)
@@ -987,6 +1011,95 @@ class MainWindow(QMainWindow):
         if v is not None:
             self.set_display("Mesh (shaded)")
             self.model.set_selection("mesh", edit.small_component_faces(self.chunk, v["f"]))
+
+    # ------------------------------------------------------------------ section plane
+    def toggle_section(self):
+        on = self.a_section.isChecked()
+        if on and self.chunk is None:
+            self.a_section.setChecked(False); return
+        self.model.set_section(on)
+        if not on:
+            self.a_section_slab.setChecked(False)
+            self.status("Section off")
+
+    def _section_do(self, fn):
+        if not self.model.section_active():
+            if self.chunk is None:
+                return
+            self.a_section.setChecked(True); self.model.set_section(True)
+        fn()
+
+    def _section_slab(self):
+        on = self.a_section_slab.isChecked()
+        self._section_do(lambda: self.model.section_set_mode("slab" if on else "clip"))
+
+    def _section_scale(self):
+        """model units -> real units (metres once a scale / reference is set)"""
+        return MK.transform_scale(MK.get_transform(self.chunk)) if self.chunk is not None else 1.0
+
+    def _section_thickness(self):
+        if not self.model.section_active():
+            self._section_do(lambda: None)
+        s = self._section_scale()
+        unit = "m" if self.chunk is not None and self.chunk.transform is not None else "units"
+        cur = self.model._sec["thickness"] * s
+        val, ok = QInputDialog.getDouble(self, "Section", "Slice thickness and step (%s):" % unit, cur, 0.0, 1e9, 4)
+        if ok and val > 0:
+            self.model.section_set_thickness(val / s)
+
+    def _section_status(self, info):
+        if info is None or self.chunk is None:
+            return
+        s = self._section_scale()
+        unit = "m" if self.chunk.transform is not None else "units"
+        parts = ["Section"]
+        if info.get("offset") is not None:
+            parts.append("offset %.4g %s from centre" % (info["offset"] * s, unit))
+        if info.get("width") is not None:
+            parts.append("cut %.4g × %.4g %s" % (info["width"] * s, info["height"] * s, unit))
+        else:
+            parts.append("plane does not cut the model")
+        self.status(" · ".join(parts) + "   (drag plane = slide · arrow = tilt · [ ] = step · Shift+V = look at)")
+
+    def export_section(self):
+        if not self.model.section_active():
+            self.status("Turn on View → Section → Section Plane (X) first"); return
+        prof, kind = self.model.section_profile()
+        if prof is None:
+            self.status("The section plane does not cut the model"); return
+        fn, _ = QFileDialog.getSaveFileName(self, "Export section outline",
+                                            os.path.join(self.project.dir, "section.dxf"),
+                                            "DXF drawing, 2D in the section plane (*.dxf);;CSV points, 3D (*.csv)")
+        if not fn:
+            return
+        T = MK.get_transform(self.chunk)
+        u, v = self.model._plane_axes()
+        o = self.model._sec["origin"]
+        segs = []
+        if kind == "lines":
+            P = np.asarray(prof.points, float)
+            L = np.asarray(prof.lines).reshape(-1, 3)[:, 1:] if prof.n_lines else np.zeros((0, 2), int)
+            segs = L
+        else:
+            P = np.asarray(prof, float)
+        if fn.lower().endswith(".csv"):
+            W = MK.apply_transform(T, P)
+            np.savetxt(fn, W, delimiter=",", fmt="%.6f", header="x,y,z", comments="")
+        else:
+            s = self._section_scale()
+            Q = np.stack([(P - o) @ u, (P - o) @ v], 1) * s       # 2D drawing coords, real units
+            out = ["0", "SECTION", "2", "ENTITIES"]
+            if len(segs):
+                for a, b in segs:
+                    out += ["0", "LINE", "8", "SECTION", "10", "%.6f" % Q[a, 0], "20", "%.6f" % Q[a, 1], "30", "0",
+                            "11", "%.6f" % Q[b, 0], "21", "%.6f" % Q[b, 1], "31", "0"]
+            else:
+                for x, y in Q:
+                    out += ["0", "POINT", "8", "SECTION", "10", "%.6f" % x, "20", "%.6f" % y, "30", "0"]
+            out += ["0", "ENDSEC", "0", "EOF"]
+            with open(fn, "w") as f:
+                f.write("\n".join(out) + "\n")
+        self.status("Section outline saved: %s" % fn)
 
     def toggle_region_edit(self):
         on = self.a_region_edit.isChecked()
