@@ -682,8 +682,14 @@ def turntable_frame(chunk):
     cameras go around the axis, whatever the platter shows)."""
     sp = chunk.load_sparse()
     X = sp["points"]
-    C = np.array([chunk.cameras[i].center for i in chunk.aligned_cameras()])
     est = (chunk.turntable or {}).get("estimate") or {}
+    cams = chunk.aligned_cameras()
+    if est:                                              # merged sessions: one ring per session -- use the first
+        first = next(iter(est))
+        sel = [i for i in cams if chunk.cameras[i].session == first]
+        if len(sel) >= 5:
+            cams = sel
+    C = np.array([chunk.cameras[i].center for i in cams])
     if est:
         z = np.asarray(next(iter(est.values()))["axis"], float)
     else:                                                # normal of the plane of the camera ring
@@ -700,6 +706,55 @@ def turntable_frame(chunk):
     centre = c + sol[0] * x + sol[1] * y
     radius = float(np.sqrt(max(sol[2] + sol[0] ** 2 + sol[1] ** 2, 1e-12)))
     return z, centre, radius
+
+
+def measure_height(chunk):
+    """The object's height on the turntable in model units: from the platter surface to its highest point, along
+    the turntable axis. Uses the dense point cloud when there is one (thin tops such as a spire have few tie
+    points) if it was built on the current alignment, else the object's tie points. Returns (height, source)."""
+    sp = chunk.load_sparse()
+    if sp is None:
+        raise RuntimeError("align the photos first")
+    z, centre, Rc = turntable_frame(chunk)
+    X = sp["points"]
+    h = (X - centre) @ z
+    rad = np.linalg.norm((X - centre) - np.outer(h, z), axis=1)
+    hh = h[rad < 0.9 * Rc]
+    bw = 0.004 * Rc
+    bins = np.arange(np.percentile(hh, 0.5), np.percentile(hh, 99.5) + bw, bw)
+    cnt, edges = np.histogram(hh, bins)
+    h0 = float(edges[np.argmax(np.convolve(cnt, np.ones(3), "same"))] + bw / 2)    # platter surface
+    import os
+    pc = os.path.join(chunk.dir, "point_cloud.ply")
+    top, src = None, "tie points"
+    spf = os.path.join(chunk.dir, "sparse.npz")
+    # only a cloud built on the current alignment (after re-aligning, the old cloud is in another frame)
+    if os.path.exists(pc) and os.path.getmtime(pc) >= os.path.getmtime(spf):
+        from .io import read_ply_sampled
+        V = read_ply_sampled(pc, 2_000_000)["verts"]
+        hv = (V - centre) @ z
+        rv = np.linalg.norm((V - centre) - np.outer(hv, z), axis=1)
+        hv = hv[rv < 0.9 * Rc]
+        if len(hv) > 100:
+            top, src = float(np.percentile(hv, 99.9)), "dense cloud"
+    if top is None:
+        obj, _ = object_point_ids(chunk)
+        if obj.sum() < 10:
+            raise RuntimeError("no object points found above the platter")
+        top = float(np.percentile(h[obj], 99.8))
+    if top <= h0:
+        raise RuntimeError("could not find the object above the platter")
+    return top - h0, src
+
+
+def scale_from_height(chunk, metres):
+    """Turntable: scale the model so the object's height (platter surface to top, along the turntable axis) is
+    `metres`. Re-applied automatically after re-alignment."""
+    from .markers import set_scale
+    hgt, src = measure_height(chunk)
+    log("  object height in the model: %.4g units (from the %s)" % (hgt, src))
+    return set_scale(chunk, metres / hgt, "the object height (%.4g m, turntable)" % metres,
+                     dict(kind="height", metres=float(metres), model_height=float(hgt)))
 
 
 def object_point_ids(chunk, voxel=0.02):

@@ -248,6 +248,16 @@ rather than fully upside down, so the two sessions share a lot of surface. Symme
 sides) are handled by the angle-aware matching. A plain, untextured symmetric object still needs markers or
 texture on it.
 
+**Scale without markers:** **Tools > Set Scale…** gives the model its real size from:
+- **a distance measured with the Ruler (U):** click two points on the model, then enter their real distance;
+- **the object height (turntable):** enter the real height. The model is measured from the platter surface to
+  the top, along the turntable axis. This scale is re-applied after re-aligning and refined when the dense cloud
+  is built;
+- **a scale factor.**
+
+The model is kept upright (Z along the turntable axis), and the Ruler and exports then use metres. CLI:
+`shapekit scale PROJECT --height 0.15` (or `--factor F`); without options it prints the measured model height.
+
 ## Markers, coded targets and scale
 
 ```bat

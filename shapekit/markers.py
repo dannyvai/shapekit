@@ -758,6 +758,55 @@ def update_transform(chunk):
     return rep
 
 
+# ----------------------------------------------------------------------------- scale without markers
+def set_scale(chunk, s, mode, ref=None):
+    """Give the model a real size without markers: chunk.transform = uniform scale `s` (internal units -> metres),
+    oriented like the region (Z up; on a turntable the region is upright along the turntable axis) and centred on
+    it. `ref` (dict) records how the scale was obtained, so it can be shown and re-applied after re-alignment
+    when it does not depend on picked points (see reapply_scale). Overrides a marker-based transform."""
+    if not np.isfinite(s) or s <= 0:
+        raise ValueError("invalid scale %r" % s)
+    c = np.array(chunk.region["center"]) if chunk.region else np.zeros(3)
+    Rr = np.array(chunk.region["R"]) if chunk.region else np.eye(3)
+    T = np.eye(4); T[:3, :3] = s * Rr; T[:3, 3] = -s * Rr @ c
+    chunk.transform = T.tolist()
+    chunk.scale_ref = dict(ref or {}, mode=mode, scale=float(s))
+    chunk.stats["reference"] = dict(mode=mode, scale=float(s), marker_rmse=None, scalebar_rmse=None)
+    log("Scale set from %s: 1 model unit = %.6g m" % (mode, s))
+    return T
+
+
+def scale_from_distance(chunk, Xa, Xb, metres):
+    """Two points on the model (internal coordinates, e.g. measured with the Ruler) and their real distance."""
+    d = float(np.linalg.norm(np.subtract(Xa, Xb)))
+    if d <= 0:
+        raise ValueError("the two points are the same")
+    return set_scale(chunk, metres / d, "a measured distance (%.4g m)" % metres,
+                     dict(kind="distance", a=list(map(float, Xa)), b=list(map(float, Xb)), metres=float(metres)))
+
+
+def scale_from_factor(chunk, factor):
+    return set_scale(chunk, float(factor), "a scale factor", dict(kind="factor"))
+
+
+def reapply_scale(chunk):
+    """After re-alignment (new internal frame): re-apply a scale that does not depend on picked points (object
+    height on a turntable, a plain factor is meaningless in a new frame and is dropped). Returns True if applied."""
+    ref = getattr(chunk, "scale_ref", None)
+    if not ref:
+        return False
+    if ref.get("kind") == "height":
+        from .turntable import scale_from_height
+        try:
+            scale_from_height(chunk, ref["metres"])
+            return True
+        except Exception as e:
+            log("  scale not re-applied: %s" % e)
+    chunk.scale_ref = None
+    log("  the scale (%s) belonged to the previous alignment - set it again (Tools > Set Scale)" % ref.get("mode"))
+    return False
+
+
 def measure_distance(chunk, Xa, Xb):
     T = get_transform(chunk)
     return float(np.linalg.norm(apply_transform(T, Xa) - apply_transform(T, Xb)))

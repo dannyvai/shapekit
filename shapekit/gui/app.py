@@ -154,6 +154,9 @@ class MainWindow(QMainWindow):
             self._act(t, "Optimize Cameras…", self.optimize),
         ]
         self._act(t, "Camera Calibration…", self.camera_calibration)
+        self._act(t, "Set Scale…", self.set_scale_dialog,
+                  tip="Give the model its real size without markers: a distance measured with the Ruler, the object "
+                      "height on a turntable, or a scale factor")
         t.addSeparator()
         mm = t.addMenu("Masks")
         self.workflow_actions += [
@@ -579,6 +582,62 @@ class MainWindow(QMainWindow):
                 self.project.save()
         self.run("Import turntable video", job)
 
+    UNITS = {"mm": 0.001, "cm": 0.01, "m": 1.0}
+
+    def set_scale_dialog(self):
+        """Scale without markers: Ruler distance, turntable object height, or a factor."""
+        if not self._need("aligned"):
+            return
+        from .. import markers as MK
+        ch = self.chunk
+        methods, notes = [], []
+        pts = list(getattr(self.model, "measure_pts", []) or [])
+        if len(pts) == 2:
+            d = float(np.linalg.norm(np.subtract(pts[0], pts[1])))
+            methods.append("Ruler: the distance just measured")
+            notes.append("Ruler: the two points you measured are %.4g model units apart." % d)
+        else:
+            notes.append("Ruler: to use a known distance, measure it first with the Ruler (U): click its two ends "
+                         "on the model, then open this dialog again.")
+        h = None
+        if getattr(ch, "turntable", None):
+            try:
+                from ..turntable import measure_height
+                h, src = measure_height(ch)
+                methods.append("Object height (turntable)")
+                notes.append("Turntable: the object is %.4g model units high, from the platter surface to its top "
+                             "(measured on the %s). Enter its real height." % (h, src))
+            except Exception as e:
+                notes.append("Turntable: object height not measurable (%s)." % e)
+        methods.append("Scale factor (metres per model unit)")
+        refs = [m for m in ch.markers or [] if m.get("reference")]
+        if refs or ch.scalebars:
+            notes.append("Note: this replaces the scale from your markers / scale bars.")
+        cur = getattr(ch, "scale_ref", None)
+        if cur:
+            notes.append("Current scale: from %s." % cur.get("mode"))
+        v = ParamDialog.ask("Set Scale", [
+            ("method", "Method", "choice", methods[0], methods),
+            ("value", "Real distance / height (or the factor)", "float", 10.0, (0.0, 1e9, 4)),
+            ("unit", "Unit", "choice", "cm", list(self.UNITS))], self, note="\n".join(notes))
+        if v is None:
+            return
+        val = float(v["value"])
+        if val <= 0:
+            QMessageBox.information(self, "Set Scale", "Enter a value above 0."); return
+        try:
+            if v["method"].startswith("Ruler"):
+                MK.scale_from_distance(ch, pts[0], pts[1], val * self.UNITS[v["unit"]])
+            elif v["method"].startswith("Object height"):
+                from ..turntable import scale_from_height
+                scale_from_height(ch, val * self.UNITS[v["unit"]])
+            else:
+                MK.scale_from_factor(ch, val)
+        except Exception as e:
+            QMessageBox.information(self, "Set Scale", str(e)); return
+        self.save(); self.refresh_all()
+        self.status("Scale set: 1 model unit = %.5g m — the Ruler and exports now use metres" % ch.scale_ref["scale"])
+
     def add_photos(self):
         if not self._need(None):
             return
@@ -933,8 +992,11 @@ class MainWindow(QMainWindow):
             self.model.draw_measure(pts)
             if len(pts) == 2:
                 d = MK.measure_distance(self.chunk, pts[0], pts[1])
-                unit = "m" if self.chunk.transform is not None else "units (no scale set)"
-                self.status("Distance: %.4f %s" % (d, unit))
+                if self.chunk.transform is not None:
+                    self.status("Distance: %.4f m (%.1f mm)" % (d, d * 1000))
+                else:
+                    self.status("Distance: %.4f units (no scale set) — Tools > Set Scale… gives it its real length"
+                                % d)
 
     # ------------------------------------------------------------------ editing
     def _selection_or_warn(self):

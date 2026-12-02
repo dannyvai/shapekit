@@ -784,6 +784,8 @@ def align_photos(chunk, accuracy="high", max_features=10000, sequential_window=1
     if turntable:
         TT.region(chunk)                         # upright along the turntable axis, whole object inside
         TT.object_masks(chunk)                   # keep the static room out of the depth maps
+    from .markers import reapply_scale
+    reapply_scale(chunk)                         # a marker-less scale that survives re-alignment (object height)
     if use_markers:
         from . import markers as MK
         try:                                     # which detections are the same physical target: by 3D position

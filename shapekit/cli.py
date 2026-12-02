@@ -17,6 +17,7 @@
   python -m shapekit info     PROJECT
   python -m shapekit sensor   PROJECT --model fisheye_equidistant [--sensor 0] [--f 900] [--fixed]
   python -m shapekit masks    PROJECT ai [--groups people vehicles] | import DIR [--pattern ...] | clear
+  python -m shapekit scale    PROJECT --height 0.15 (turntable object height in m) | --factor F
   python -m shapekit refine-mesh PROJECT [--iterations 3]
   python -m shapekit close-holes PROJECT [--max-edges 200]
   python -m shapekit flythrough PROJECT [--pattern orbit|helix|flyover|reveal|topdown|capture] [--seconds 20]
@@ -225,6 +226,23 @@ def cmd_scalebar(a):
     rep = update_transform(ch)
     for b in rep["scalebars"]:
         print("  %s - %s: %.4f (estimated %.4f, error %+.4f)" % (b["a"], b["b"], b["distance"], b["estimated"], b["error"]))
+    p.save()
+
+
+def cmd_scale(a):
+    """Scale without markers: object height on a turntable, or a factor."""
+    p, ch = _open(a)
+    if a.height is not None:
+        from .turntable import scale_from_height
+        scale_from_height(ch, a.height)
+    elif a.factor is not None:
+        from .markers import scale_from_factor
+        scale_from_factor(ch, a.factor)
+    else:
+        from .turntable import measure_height
+        h, src = measure_height(ch)
+        print("object height in the model: %.4g units (%s). Give its real height with --height METRES" % (h, src))
+        return
     p.save()
 
 
@@ -575,6 +593,9 @@ def main(argv=None):
     s.add_argument("--no-guided", action="store_true"); s.add_argument("--reset", action="store_true")
     s = sp("scalebar", cmd_scalebar); s.add_argument("a"); s.add_argument("b")
     s.add_argument("distance", type=float); s.add_argument("--accuracy", type=float, default=0.001)
+    s = sp("scale", cmd_scale, help="scale without markers: --height (turntable object height) or --factor")
+    s.add_argument("--height", type=float, default=None, help="real object height in metres (turntable)")
+    s.add_argument("--factor", type=float, default=None, help="metres per model unit")
     s = sp("reference", cmd_reference); s.add_argument("csv", help="label,x,y,z[,accuracy] per line")
     s = sub.add_parser("gui", help="desktop GUI"); s.add_argument("project", nargs="?")
     s.set_defaults(fn=lambda a: __import__("shapekit.gui", fromlist=["run"]).run(a.project))

@@ -102,6 +102,7 @@ class Chunk:
         self.scalebars = []
         self.transform = None  # 4x4 similarity internal -> world (None = identity / arbitrary scale)
         self.turntable = None  # dict(sessions={name: settings}) for turntable captures (turntable.py)
+        self.scale_ref = None  # how a marker-less scale was set (markers.set_scale): kind, value
 
     @property
     def dir(self):
@@ -136,7 +137,8 @@ class Chunk:
         return dict(label=self.label, dirname=self.dirname, sensors=[s.to_dict() for s in self.sensors],
                     cameras=[c.to_dict() for c in self.cameras], region=self.region, stats=self.stats, log=self.log,
                     markers=self.markers, scalebars=self.scalebars, transform=self.transform,
-                    **({"turntable": self.turntable} if self.turntable else {}))
+                    **({"turntable": self.turntable} if self.turntable else {}),
+                    **({"scale_ref": self.scale_ref} if self.scale_ref else {}))
 
     @staticmethod
     def from_dict(project, d):
@@ -146,6 +148,7 @@ class Chunk:
         ch.region, ch.stats, ch.log = d.get("region"), d.get("stats", {}), d.get("log", [])
         ch.markers, ch.scalebars, ch.transform = d.get("markers", []), d.get("scalebars", []), d.get("transform")
         ch.turntable = d.get("turntable")
+        ch.scale_ref = d.get("scale_ref")
         return ch
 
 

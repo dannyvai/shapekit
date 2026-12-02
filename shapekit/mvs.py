@@ -564,6 +564,7 @@ def build_point_cloud(chunk, point_spacing=None, stride=1, min_conf=0):
     chunk.stats["point_cloud"] = dict(points=int(len(P)), spacing=float(point_spacing))
     chunk.add_log("Build Point Cloud", time.time() - t0, points=int(len(P)))
     log("Point cloud: %d points (spacing %.4g)" % (len(P), point_spacing))
+    _refresh_height_scale(chunk)
     return P, Cc, N, Q
 
 
@@ -700,7 +701,20 @@ def _build_point_cloud_streaming(chunk, cams, stride, point_spacing, min_conf, e
     chunk.stats["point_cloud"] = dict(points=int(n_out), spacing=float(point_spacing))
     chunk.add_log("Build Point Cloud", time.time() - t0, points=int(n_out))
     log("Point cloud: %d points (spacing %.4g)" % (n_out, point_spacing))
+    _refresh_height_scale(chunk)
     return None, None, None, None
+
+
+def _refresh_height_scale(chunk):
+    """A turntable scale from the object height is re-measured on the new dense cloud (more accurate than the tie
+    points: thin tops have few of them)."""
+    ref = getattr(chunk, "scale_ref", None)
+    if ref and ref.get("kind") == "height":
+        try:
+            from .turntable import scale_from_height
+            scale_from_height(chunk, ref["metres"])
+        except Exception as e:
+            log("  scale not refreshed from the dense cloud: %s" % e)
 
 
 def estimate_gsd(chunk, scale):
